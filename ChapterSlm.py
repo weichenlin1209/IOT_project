@@ -311,10 +311,11 @@ class YTEngine:
     @staticmethod
     def build_worker_command(task_type, payload_file=""):
         import sys, os
-        exec_name = os.path.basename(sys.executable).lower()
-        is_dev_python = (exec_name in ("python.exe", "pythonw.exe")) and ("__compiled__" not in globals()) and (not getattr(sys, "frozen", False))
         
-        if is_dev_python:
+        # 🛡️ 跨平台啟動識別：直接檢查是否為純腳本環境
+        is_frozen = getattr(sys, "frozen", False) or ("__compiled__" in globals())
+        
+        if not is_frozen:
             cmd = [sys.executable, "-u", os.path.abspath(__file__), "--worker-mode", "--task-type", task_type]
         else:
             cmd = [sys.executable, "--worker-mode", "--task-type", task_type]
@@ -1195,6 +1196,11 @@ def handle_cli_dispatch():
                     except Exception: pass
 
             try:
+                # 🛡️ 跨平台核心級生命週期防護：建立獨立處理程序群組首領
+                if os.name != 'nt':
+                    try: os.setpgrp()
+                    except Exception: pass
+
                 # 🛡️ 安全重構編碼 (保護機制)
                 if sys.stdout is not None:
                     try: sys.stdout.reconfigure(encoding='utf-8')
@@ -1230,15 +1236,22 @@ def handle_cli_dispatch():
                 def listen_stdin():
                     if sys.stdin is None: return
                     try:
-                        for line in sys.stdin:
+                        while True:
+                            line = sys.stdin.readline()
+                            if line == "":  # 🛡️ 管線斷裂 (EOF)：代表父處理程序已消亡
+                                cancel_event.set()
+                                os._exit(0)
+                                
                             input_queue.put(line)
-                            # 🛡️ 即時攔截中斷指令
                             try:
                                 cmd_data = json.loads(line.strip())
                                 if cmd_data.get("cmd") == "STOP":
                                     cancel_event.set()
                                     safe_emit("LOG", tr("收到中止指令，準備安全退出..."))
                             except Exception: pass
+                    except (ValueError, OSError): # 🛡️ 捕捉 I/O 關閉例外 (連線消亡)
+                        cancel_event.set()
+                        os._exit(0)
                     except Exception: pass
 
                 listener_thread = threading.Thread(target=listen_stdin, daemon=True)
@@ -1607,7 +1620,18 @@ class SubprocessWorker(QObject):
                         subprocess.run(["taskkill", "/F", "/T", "/PID", str(pid)], capture_output=True, creationflags=CREATE_NO_WINDOW)
                 except Exception: pass
             else:
-                self.process.kill()
+                try:
+                    pid = self.process.processId()
+                    if pid > 0:
+                        import signal
+                        pgid = os.getpgid(pid)
+                        # 🛡️ 雙重防自殺結界：確保子程序已獨立門戶，且絕對不等於主程式群組
+                        if pgid == pid and pgid != os.getpgrp():
+                            os.killpg(pgid, signal.SIGKILL)
+                        else:
+                            self.process.kill()
+                except Exception:
+                    self.process.kill() # 最終退避備案
                 
         if self.assigned_payload_path and os.path.exists(self.assigned_payload_path):
             try: os.remove(self.assigned_payload_path)
@@ -3437,7 +3461,13 @@ class TabSettings(BaseTab):
         form1.addRow(tr("最大算力(執行緒):"), cb_thread); form1.addRow(warn_lbl)
         
         cb_font = QComboBox()
-        fonts = [f for f in ["微軟正黑體", "Microsoft JhengHei", "Arial", "Consolas"] if f in QFontDatabase.families()]
+        candidate_fonts = [
+            "微軟正黑體", "Microsoft JhengHei", 
+            "Noto Sans CJK TC", "Noto Sans TC", "WenQuanYi Zen Hei",
+            "PingFang TC", "Heiti TC", 
+            "Arial", "Consolas"
+        ]
+        fonts = [f for f in candidate_fonts if f in QFontDatabase.families()]
         curr_font = self.config.get("font_family", "") or "Microsoft JhengHei"
         if curr_font not in fonts: fonts.insert(0, curr_font)
         cb_font.addItems(fonts); cb_font.setCurrentText(curr_font)
