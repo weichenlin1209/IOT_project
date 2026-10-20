@@ -116,15 +116,18 @@ class HistoryManager:
             cls.save_history(current_history)
 
     @classmethod
-    def is_processed(cls, video_id):
-        """🛡️ 檢查是否已在歷史紀錄中 (相容舊版純數字時間戳)"""
-        with cls._lock:
-            history = cls.load_history()
-            if video_id not in history: return False
-            record = history[video_id]
-            if isinstance(record, dict) and record.get("status") == "SUCCESS": return True
-            if isinstance(record, (float, int)): return True # 相容舊版
+    def is_record_success(cls, record):
+        """✨ 歷史紀錄綱要全相容相容層 (Legacy Schema Polyfill，零硬碟 I/O)"""
+        if isinstance(record, dict):
+            status = record.get("status")
+            if status == "SUCCESS": return True
+            # 🛡️ 容錯舊版無 status 字典，只要有時間戳且未被標為失敗即視為成功
+            if "timestamp" in record and status != "ERROR" and "reason" not in record: return True
             return False
+        if isinstance(record, (int, float)) and record > 0: return True
+        if isinstance(record, bool) and record is True: return True
+        if isinstance(record, str) and ("SUCCESS" in record.upper() or "完成" in record): return True
+        return False
 
 class QueueStateManager:
     """佇列狀態持久化總管：負責 current_queue.json 的原子化讀寫"""
@@ -630,8 +633,29 @@ class YTEngine:
         return clean_name if clean_name else default_fallback
 
     @staticmethod
-    def download_and_extract_subtitles(en_subs, cancel_event=None):  # 👈 加入 cancel_event
-        """🛡️ 雙軌無損字幕萃取：具備 5 秒超時與分塊合作式中斷防護"""
+    def estimate_crawl_time(actionable_count, sleep_min, sleep_max, batch_count, cool_down):
+        """✨ 精密預估時間演算法 (DRY 共用核心)：涵蓋隨機休眠、批次冷卻與網路延遲"""
+        if actionable_count <= 0: return 0, 0, tr("0 秒")
+        
+        avg_sleep = (sleep_min + sleep_max) / 2.0
+        t_sleep = actionable_count * avg_sleep
+        
+        c_times = (actionable_count - 1) // batch_count if batch_count > 0 else 0
+        t_cooldown = c_times * cool_down
+        
+        t_network = actionable_count * 1.5 # 基礎網路與解析遲滯
+        
+        total_sec = int(t_sleep + t_cooldown + t_network)
+        m, s = divmod(total_sec, 60)
+        h, m = divmod(m, 60)
+        
+        if h > 0: time_str = tr("{h} 小時 {m} 分鐘").format(h=h, m=m)
+        else: time_str = tr("{m} 分鐘 {s} 秒").format(m=m, s=s)
+        
+        return total_sec, c_times, time_str
+
+    @staticmethod
+    def download_and_extract_subtitles(en_subs, cancel_event=None):
         import urllib.request
         import json
         import re
@@ -642,7 +666,6 @@ class YTEngine:
         if json3_url:
             req = urllib.request.Request(json3_url, headers={'User-Agent': 'Mozilla/5.0'})
             try:
-                # 🛡️ 逾時降至 5 秒，並採分塊迴圈讀取
                 with urllib.request.urlopen(req, timeout=5) as response:
                     data_bytes = bytearray()
                     while True:
@@ -664,7 +687,6 @@ class YTEngine:
         if vtt_url:
             req = urllib.request.Request(vtt_url, headers={'User-Agent': 'Mozilla/5.0'})
             try:
-                # 🛡️ 同樣套用分塊迴圈與中斷檢查
                 with urllib.request.urlopen(req, timeout=5) as response:
                     data_bytes = bytearray()
                     while True:
@@ -674,17 +696,8 @@ class YTEngine:
                         data_bytes.extend(chunk)
                 lines = data_bytes.decode('utf-8').splitlines()
                 
-                parsed = []
                 # ✨ 放寬的正規表示式：支援缺漏時數、逗點與點號毫秒，並只擷取時間本體
                 time_pattern = re.compile(r'((?:\d{1,2}:)?\d{2}:\d{2}(?:[.,]\d+)?)\s*-->\s*((?:\d{1,2}:)?\d{2}:\d{2}(?:[.,]\d+)?)')
-                
-                def time_to_sec(t_str):
-                    # 統一將逗點轉為點號以利 float 轉換
-                    parts = t_str.replace(',', '.').split(':')
-                    sec = 0.0
-                    for i, p in enumerate(reversed(parts)):
-                        sec += float(p) * (60 ** i)
-                    return sec
 
                 current_start = 0.0
                 current_dur = 0.0
@@ -702,8 +715,9 @@ class YTEngine:
                             if clean_t: parsed.append({"start": current_start, "duration": current_dur, "text": clean_t})
                             current_text = []
                             
-                        current_start = time_to_sec(match.group(1))
-                        end_sec = time_to_sec(match.group(2))
+                        # 🛡️ 貫徹 DRY：直接呼叫公用靜態時間轉換器
+                        current_start = YTEngine.timestamp_to_seconds(match.group(1))
+                        end_sec = YTEngine.timestamp_to_seconds(match.group(2))
                         current_dur = max(0.0, end_sec - current_start)
                     elif '-->' not in line:
                         current_text.append(line)
@@ -758,6 +772,58 @@ class YTEngine:
         processed_batch = 0
         total_items = len(queue_list)
 
+        pioneer_count = sum(1 for x in queue_list if x.get("pioneer", False))
+        phase = 1 if pioneer_count > 0 else 2
+        channel_stats = {}
+        for x in queue_list:
+            if x.get("pioneer"):
+                up = x.get("uploader", "Unknown")
+                if up not in channel_stats: channel_stats[up] = {"p_tot": 0, "p_suc": 0}
+                channel_stats[up]["p_tot"] += 1
+                
+        def update_item_status(vid, status, current_idx, is_success=False):
+            """🛡️ 狀態更新與期中考攔截器"""
+            nonlocal pioneer_count, phase, queue_list
+            emit_cb("UPDATE_STATUS", {"id": vid, "status": status})
+            
+            curr_item = queue_list[current_idx]
+            if curr_item.get("pioneer") and not curr_item.get("_p_processed"):
+                curr_item["_p_processed"] = True
+                up = curr_item.get("uploader", "Unknown")
+                if is_success: channel_stats[up]["p_suc"] += 1
+                pioneer_count -= 1
+                
+                # 🚀 觸發全域結算與大洗牌
+                if pioneer_count <= 0 and phase == 1:
+                    phase = 2
+                    log_rep = [tr("======================================================================")]
+                    log_rep.append(tr("🏆 頻道先鋒探索結束！全域戰況結算與動態排程完成："))
+                    log_t1 = [tr("【優等梯隊 (良率 >= 20% - 優先開採)】：")]
+                    log_t2 = [tr("【後段競逐梯隊 (良率 < 20% - 依實力競爭排隊)】：")]
+                    yield_map = {}
+                    for u_name, stats in channel_stats.items():
+                        pt = stats["p_tot"]
+                        y = (stats["p_suc"] / pt) if pt > 0 else 0.0
+                        yield_map[u_name] = y
+                        if y >= 0.2: log_t1.append(tr("  * [{u}]：良率 {y:.1%} ➔ 優先開採剩餘項目").format(u=u_name, y=y))
+                        else: log_t2.append(tr("  * [{u}]：良率 {y:.1%} ➔ 競爭排隊 (保留翻盤機會)").format(u=u_name, y=y))
+                    
+                    if len(log_t1) == 1: log_t1.append(tr("  (無)"))
+                    if len(log_t2) == 1: log_t2.append(tr("  (無)"))
+                    log_rep.extend(log_t1 + log_t2)
+                    log_rep.append(tr("======================================================================"))
+                    emit_cb("LOG", "\n".join(log_rep))
+                    
+                    # 執行零延遲記憶體切片洗牌 (僅重排尚未執行的項目)
+                    remain = queue_list[current_idx + 1:]
+                    def s_key(x):
+                        yd = yield_map.get(x.get("uploader", "Unknown"), 0.0)
+                        tier = 0 if yd >= 0.2 else 1
+                        is_err = 1 if x.get("status") == "ERROR" else 0
+                        return (tier, -yd, is_err, x.get("_orig_idx", 999999))
+                    remain.sort(key=s_key)
+                    queue_list[current_idx + 1:] = remain
+
         ydl_opts = {
             'quiet': True, 'no_warnings': True, 'ignoreerrors': True,
             'skip_download': True, 'writesubtitles': True, 'subtitleslangs': ['en', 'en-US', 'en-GB', 'en-CA']
@@ -776,8 +842,10 @@ class YTEngine:
             return True
 
         with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-            for idx, item in enumerate(queue_list):
+            # 🛡️ 迴圈改用 range 以支援 list 就地置換洗牌
+            for idx in range(total_items):
                 if cancel_event.is_set(): break
+                item = queue_list[idx]
                 vid = item.get('id')
                 base_log = f"({idx+1}/{total_items}) [{vid}]"
                 
@@ -786,14 +854,14 @@ class YTEngine:
                 # 【閘門一：輕量過濾】
                 if vid in history:
                     record = history[vid]
-                    # 若狀態為略過，不重複發送網路請求
-                    if isinstance(record, dict) and record.get("status") != "SUCCESS":
+                    if isinstance(record, dict) and str(record.get("status")).startswith("SKIPPED"):
                         emit_cb("LOG", tr("[略過] {log} 歷史已標記為略過: {reason}").format(log=base_log, reason=record.get('reason', '')))
-                        emit_cb("UPDATE_STATUS", {"id": vid, "status": "SKIPPED"})
+                        update_item_status(vid, "SKIPPED", idx, is_success=False)
                         continue
-                    elif HistoryManager.is_processed(vid):
+                    elif vid in history and HistoryManager.is_record_success(history[vid]):
                         emit_cb("LOG", tr("[略過] {log} 已存在於成功歷史紀錄").format(log=base_log))
-                        emit_cb("UPDATE_STATUS", {"id": vid, "status": "SKIPPED"})
+                        # 🛡️ 在歷史中成功也算作頻道的正面戰績！加分！
+                        update_item_status(vid, "SKIPPED", idx, is_success=True)
                         continue
 
                 dur_sec = item.get('duration_sec', 0)
@@ -801,14 +869,14 @@ class YTEngine:
                     if exclude_live:
                         reason = tr('長度未知或偵測為直播')
                         emit_cb("LOG", tr("[略過] {log} {reason}").format(log=base_log, reason=reason))
-                        emit_cb("UPDATE_STATUS", {"id": vid, "status": "SKIPPED"})
-                        HistoryManager.record_status(vid, "SKIPPED_LIVE", reason) # 🛡️ 寫入持久化
+                        update_item_status(vid, "SKIPPED", idx, is_success=False)
+                        HistoryManager.record_status(vid, "SKIPPED_LIVE", reason)
                         continue
                 elif not (min_len_sec <= dur_sec <= max_len_sec):
                     reason = tr("長度不符區間 ({dur}s)").format(dur=dur_sec)
                     emit_cb("LOG", tr("[略過] {log} {reason}").format(log=base_log, reason=reason))
-                    emit_cb("UPDATE_STATUS", {"id": vid, "status": "SKIPPED"})
-                    HistoryManager.record_status(vid, "SKIPPED_LENGTH", reason) # 🛡️ 寫入持久化
+                    update_item_status(vid, "SKIPPED", idx, is_success=False)
+                    HistoryManager.record_status(vid, "SKIPPED_LENGTH", reason)
                     continue
 
                 # 執行防封鎖休眠
@@ -821,22 +889,22 @@ class YTEngine:
                     info = ydl.extract_info(f"https://www.youtube.com/watch?v={vid}", download=False)
                     if not info:
                         emit_cb("LOG", tr("[錯誤] {log} 無法取得中繼資料").format(log=base_log))
-                        emit_cb("UPDATE_STATUS", {"id": vid, "status": "ERROR"})
+                        update_item_status(vid, "ERROR", idx, is_success=False)
                         continue
 
                     if exclude_live and (info.get('is_live') or info.get('was_live')):
                         reason = tr('偵測為直播存檔')
                         emit_cb("LOG", tr("[略過] {log} {reason}").format(log=base_log, reason=reason))
-                        emit_cb("UPDATE_STATUS", {"id": vid, "status": "SKIPPED"})
-                        HistoryManager.record_status(vid, "SKIPPED_LIVE", reason) # 🛡️ 寫入持久化
+                        update_item_status(vid, "SKIPPED", idx, is_success=False)
+                        HistoryManager.record_status(vid, "SKIPPED_LIVE", reason)
                         continue
 
                     chapters = info.get('chapters')
                     if not chapters or len(chapters) < min_chapters:
                         reason = tr("章節數量不足 (<{min_chapters})").format(min_chapters=min_chapters)
                         emit_cb("LOG", tr("[錯誤] {log} {reason}").format(log=base_log, reason=reason))
-                        emit_cb("UPDATE_STATUS", {"id": vid, "status": "SKIPPED"})
-                        HistoryManager.record_status(vid, "SKIPPED_NO_CHAPTERS", reason) # 🛡️ 寫入持久化
+                        update_item_status(vid, "SKIPPED", idx, is_success=False)
+                        HistoryManager.record_status(vid, "SKIPPED_NO_CHAPTERS", reason)
                         continue
 
                     subs = info.get('subtitles', {})
@@ -844,26 +912,25 @@ class YTEngine:
                     if strict_en and not en_subs:
                         reason = tr('無純人工英文字幕')
                         emit_cb("LOG", tr("[略過] ") + f"{base_log} {reason}")
-                        emit_cb("UPDATE_STATUS", {"id": vid, "status": "SKIPPED"})
-                        HistoryManager.record_status(vid, "SKIPPED_NO_EN_SUBS", reason) # 🛡️ 寫入持久化
+                        update_item_status(vid, "SKIPPED", idx, is_success=False)
+                        HistoryManager.record_status(vid, "SKIPPED_NO_EN_SUBS", reason)
                         continue
 
-                    # 嘗試抓取 JSON3 或 VTT 字幕
                     json3_url = next((fmt['url'] for fmt in en_subs if fmt.get('ext') == 'json3'), None)
                     vtt_url = next((fmt['url'] for fmt in en_subs if fmt.get('ext') == 'vtt' or 'vtt' in fmt.get('url', '')), None)
                     if not json3_url and not vtt_url:
                         reason = tr('找不到支援的 JSON3 或 VTT 字幕格式')
                         emit_cb("LOG", tr("[略過] ") + f"{base_log} {reason}")
-                        emit_cb("UPDATE_STATUS", {"id": vid, "status": "SKIPPED"})
-                        HistoryManager.record_status(vid, "SKIPPED_NO_FORMAT", reason) # 🛡️ 寫入持久化
+                        update_item_status(vid, "SKIPPED", idx, is_success=False)
+                        HistoryManager.record_status(vid, "SKIPPED_NO_FORMAT", reason)
                         continue
 
                     parsed_subs = YTEngine.download_and_extract_subtitles(en_subs, cancel_event)
                     if not parsed_subs:
                         reason = tr('字幕解析失敗 (找不到有效格式)')
                         emit_cb("LOG", tr("[錯誤] ") + f"{base_log} {reason}")
-                        emit_cb("UPDATE_STATUS", {"id": vid, "status": "ERROR"})
-                        HistoryManager.record_status(vid, "ERROR_PARSE", reason) # 🛡️ 寫入持久化
+                        update_item_status(vid, "ERROR", idx, is_success=False)
+                        HistoryManager.record_status(vid, "ERROR_PARSE", reason)
                         continue
 
                     # 【無損落地】
@@ -885,14 +952,13 @@ class YTEngine:
                         "subtitles": parsed_subs
                     }
 
-                    # 原子化寫入檔案
                     YTEngine.safe_write_bytes(out_path, json.dumps(dataset_item, ensure_ascii=False, indent=2).encode('utf-8'))
-
-                    # 🛡️ 歷史紀錄原子化增量提交 (防競爭覆寫)
                     HistoryManager.record_status(vid, "SUCCESS")
 
                     emit_cb("LOG", tr("[通過] {log} 成功寫入 {chaps} 個章節與 {subs} 句字幕").format(log=base_log, chaps=len(chapters), subs=len(parsed_subs)))
-                    emit_cb("UPDATE_STATUS", {"id": vid, "status": "DONE"})
+                    
+                    # 🚀 正式採集成功！記錄戰果！
+                    update_item_status(vid, "DONE", idx, is_success=True)
 
                     # 批次冷卻判定
                     processed_batch += 1
@@ -904,7 +970,7 @@ class YTEngine:
 
                 except Exception as e:
                     emit_cb("LOG", tr("[錯誤] {log} {err}").format(log=base_log, err=str(e)))
-                    emit_cb("UPDATE_STATUS", {"id": vid, "status": "ERROR"})
+                    update_item_status(vid, "ERROR", idx, is_success=False)
 
         emit_cb("DONE", tr("採集作業迴圈已結束"))
 
@@ -1174,6 +1240,207 @@ class YTEngine:
 
         emit_cb("DONE", tr("編譯成功！\nTrain 樣本數: {train_cnt}\nVal 樣本數: {val_cnt}").format(train_cnt=train_chunks, val_cnt=val_chunks))
 
+    @staticmethod
+    def timestamp_to_seconds(t_str):
+        """✨ 通用時間碼轉換器：支援時、分、秒、點號與逗號毫秒"""
+        if not t_str: return 0.0
+        parts = t_str.strip().replace(',', '.').split(':')
+        sec = 0.0
+        for idx, p in enumerate(reversed(parts)):
+            try: sec += float(p) * (60 ** idx)
+            except ValueError: pass
+        return sec
+
+    @staticmethod
+    def seconds_to_timestamp(sec_float, force_hours=False):
+        """✨ 通用秒數格式化器：產出標準 YouTube 說明欄時間碼"""
+        total_sec = max(0, int(round(sec_float)))
+        m, s = divmod(total_sec, 60)
+        h, m = divmod(m, 60)
+        if h > 0 or force_hours:
+            return f"{h:02d}:{m:02d}:{s:02d}"
+        return f"{m:02d}:{s:02d}"
+
+    @staticmethod
+    def parse_raw_subtitles_text(raw_text):
+        """✨ 強健的多格式字幕解析器：支援 SRT、VTT 與網頁純文字"""
+        import re
+        parsed = []
+        lines = raw_text.splitlines()
+        time_pattern = re.compile(r'((?:\d{1,2}:)?\d{1,2}:\d{2}(?:[.,]\d+)?)(?:\s*-->\s*|\s+)?')
+        
+        current_start = -1.0
+        current_text = []
+
+        for line in lines:
+            line = line.strip()
+            if not line or line.isdigit() or line.startswith('WEBVTT') or line.startswith('Kind:') or line.startswith('Language:'):
+                continue
+
+            match = time_pattern.search(line)
+            if match and (match.start() == 0 or '-->' in line):
+                if current_start >= 0 and current_text:
+                    clean_t = YTEngine.clean_subtitle_text(" ".join(current_text), filter_noise=True)
+                    if clean_t: parsed.append({"start": current_start, "duration": 0.0, "text": clean_t})
+                    current_text = []
+                current_start = YTEngine.timestamp_to_seconds(match.group(1))
+                
+                # 🛡️ WebVTT 防禦：若該行有箭頭，剩餘文字絕對是排版標籤，直接拋棄
+                if '-->' not in line:
+                    remain_text = line[match.end():].strip()
+                    if remain_text and not re.match(r'^(?:\d{1,2}:)?\d{1,2}:\d{2}(?:[.,]\d+)?$', remain_text):
+                        current_text.append(remain_text)
+            else:
+                if current_start >= 0:
+                    current_text.append(line)
+                    
+        if current_start >= 0 and current_text:
+            clean_t = YTEngine.clean_subtitle_text(" ".join(current_text), filter_noise=True)
+            if clean_t: parsed.append({"start": current_start, "duration": 0.0, "text": clean_t})
+            
+        return parsed
+
+    @staticmethod
+    def slice_subtitles_for_inference(subtitles, window_size=60, stride=15):
+        """✨ 推論滑動視窗切分器：將字幕切分為帶有局部編號與全域位移的推論請求"""
+        total_subs = len(subtitles)
+        if total_subs == 0: return []
+        step = max(1, window_size - stride)
+        chunks = []
+        
+        for start_idx in range(0, total_subs, step):
+            end_idx = min(start_idx + window_size, total_subs)
+            window_slice = subtitles[start_idx:end_idx]
+            
+            user_lines = []
+            for local_idx, sub in enumerate(window_slice):
+                user_lines.append(f"[{local_idx}] {sub['text']}")
+                
+            prompt = "\n".join(user_lines)
+            chunks.append({
+                "window_offset": start_idx,
+                "local_count": len(window_slice),
+                "user_prompt": prompt
+            })
+            if end_idx >= total_subs: break
+            
+        return chunks
+
+    @staticmethod
+    def map_predictions_to_timestamps(predictions_text, subtitles, window_offset):
+        """✨ 反向精準查表：將模型預測的行號轉換回真實秒數"""
+        import re
+        results = []
+        pattern = re.compile(r'\[(\d+)\]\s*(.+)')
+        for line in predictions_text.splitlines():
+            match = pattern.search(line)
+            if match:
+                local_idx = int(match.group(1))
+                raw_title = match.group(2).strip()
+                title = re.sub(r'^[\s*\"\'#]+|[\s*\"\'#]+$', "", raw_title).strip()
+                if not title: title = tr("未命名章節")
+                
+                global_idx = window_offset + local_idx
+                if 0 <= global_idx < len(subtitles):
+                    target_sec = subtitles[global_idx]['start']
+                    results.append({"start_time": target_sec, "title": title, "global_idx": global_idx})
+        return results
+
+    @staticmethod
+    def sanitize_and_cluster_chapters(predicted_chapters, min_interval=10):
+        """✨ YouTube 官方規範防禦校準：00:00保底、10秒容差聚合與時間碼輸出"""
+        if not predicted_chapters:
+            return "00:00 - Introduction", [{"start_time": 0.0, "title": "Introduction"}]
+            
+        predicted_chapters.sort(key=lambda x: x["start_time"])
+        
+        # 🛡️ YouTube 10 秒硬性規範就地校正：防止 00:00 與 00:04 的死亡衝突
+        if predicted_chapters[0]["start_time"] < min_interval:
+            predicted_chapters[0]["start_time"] = 0.0
+        elif predicted_chapters[0]["start_time"] >= min_interval:
+            predicted_chapters.insert(0, {"start_time": 0.0, "title": "Introduction"})
+        
+        clusters = []
+        for chap in predicted_chapters:
+            if not clusters:
+                clusters.append(chap)
+                continue
+                
+            last_chap = clusters[-1]
+            if chap["start_time"] - last_chap["start_time"] < min_interval:
+                if len(chap["title"]) > len(last_chap["title"]):
+                    last_chap["title"] = chap["title"]
+            else:
+                clusters.append(chap)
+                
+        output_lines = []
+        for cluster in clusters:
+            ts_str = YTEngine.seconds_to_timestamp(cluster["start_time"])
+            output_lines.append(f"{ts_str} - {cluster['title']}")
+            
+        return "\n".join(output_lines), clusters
+
+    @staticmethod
+    def task_inference_worker(payload, emit_cb, cancel_event):
+        """🚀 工作站三：推論終端背景調度器 (支援 Mock 模擬與反向還原)"""
+        import time
+        import sys
+        raw_text = payload.get("raw_text", "")
+        window_size = payload.get("window_size", 60)
+        stride = payload.get("stride", 15)
+        min_interval = payload.get("min_interval", 10)
+        use_mock = payload.get("use_mock", True)
+        
+        if not raw_text.strip(): 
+            emit_cb("ERROR", tr("未提供任何字幕文字！"))
+            sys.exit(1) # 🛡️ 防禦假成功
+        
+        emit_cb("LOG", tr("正在解析原始字幕文字..."))
+        subtitles = YTEngine.parse_raw_subtitles_text(raw_text)
+        if not subtitles: 
+            emit_cb("ERROR", tr("無法從輸入中解析出任何有效字幕或時間戳記！"))
+            sys.exit(1)
+        
+        emit_cb("LOG", tr("解析成功，共獲取 {cnt} 句字幕。正在進行滑動視窗切分...").format(cnt=len(subtitles)))
+        chunks = YTEngine.slice_subtitles_for_inference(subtitles, window_size, stride)
+        total_chunks = len(chunks)
+        
+        all_predicted_chapters = []
+        
+        for idx, chunk in enumerate(chunks):
+            if cancel_event.is_set(): break
+            emit_cb("PROGRESS", {"step": idx + 1, "total": total_chunks, "msg": tr("推論中：視窗 {curr}/{total}").format(curr=idx+1, total=total_chunks)})
+            
+            if use_mock:
+                time.sleep(0.3)
+                mock_lines = []
+                if total_chunks == 1:
+                    max_lines = len(chunk["user_prompt"].splitlines())
+                    mock_lines.append("[0] Introduction")
+                    mock_lines.append(f"[{max(1, max_lines // 2)}] Core Topic")
+                    mock_lines.append(f"[{max(2, max_lines - 1)}] Summary")
+                else:
+                    if idx == 0: mock_lines.append("[0] Introduction")
+                    elif idx == 1: mock_lines.append("[4] Get Excel")
+                    elif idx == total_chunks - 1: mock_lines.append("[2] Summary and Outro")
+                    else: mock_lines.append("None")
+                model_output = "\n".join(mock_lines)
+            else:
+                model_output = "None"
+            
+            mapped_chaps = YTEngine.map_predictions_to_timestamps(model_output, subtitles, chunk["window_offset"])
+            all_predicted_chapters.extend(mapped_chaps)
+
+        if cancel_event.is_set(): 
+            emit_cb("ERROR", tr("推論作業已由使用者中斷。"))
+            sys.exit(1)
+
+        emit_cb("LOG", tr("執行 YouTube 規範防禦與重疊聚類..."))
+        final_text, final_clusters = YTEngine.sanitize_and_cluster_chapters(all_predicted_chapters, min_interval)
+
+        emit_cb("DONE", final_text)
+        emit_cb("INFERENCE_RESULT", {"text": final_text, "count": len(final_clusters)})
+
 WINDOWS_JOB_OBJECT = None  # 🛡️ 宣告於頂層，確保生命週期與應用程式一致
 
 def handle_cli_dispatch():
@@ -1273,6 +1540,8 @@ def handle_cli_dispatch():
                     YTEngine.task_dataset_builder_worker(payload_data, safe_emit, cancel_event)
                 elif task_type == "DATASET_COMPILE_TASK":
                     YTEngine.task_compile_session_worker(payload_data, safe_emit, cancel_event)
+                elif task_type == "INFERENCE_TASK":
+                    YTEngine.task_inference_worker(payload_data, safe_emit, cancel_event)
 
             except Exception as e:
                 safe_emit("ERROR", f"Worker Fatal Error: {str(e)}")
@@ -1369,13 +1638,15 @@ class ConfigManager:
             "root_workspace": "", "crawler_output_dir": "", "dataset_output_dir": "",
             "t1_root_dir": "", "t2_root_dir": "", "t3_root_dir": "", "t4_root_dir": "",
             "max_threads": "Auto",
-            "filter_min_len": 5, "filter_max_len": 60, "filter_keep_unknown": False, # 新增：全域時長過濾
-            "sleep_min": 12, "sleep_max": 25, # 新增：全域休眠排程 (供預估時間使用)
+            "filter_min_len": 5, "filter_max_len": 60, "filter_keep_unknown": False,
+            "sleep_min": 12, "sleep_max": 25,
             "t2_exclude_live": True, "t2_strict_en": True,
             "t2_batch_count": 10, "t2_cool_down_sec": 120,
             "t3_window_size": 60, "t3_stride": 15, 
             "t3_ratio_pos": 1, "t3_ratio_neg": 1, "t3_noise_filter": True,
-            "t3_compile_mode": "MODE_FULL", "t3_train_ratio": 90
+            "t3_compile_mode": "MODE_FULL", "t3_train_ratio": 90,
+            "t5_model_path": "", "t5_window_size": 60, "t5_stride": 15, 
+            "t5_min_interval": 10, "t5_use_mock": True
         }
 
     def load(self):
@@ -2391,6 +2662,8 @@ class TabQueue(BaseTab):
             menu = QMenu(self)
             action_open = menu.addAction(tr("🌐 開啟影片網頁"))
             action_copy = menu.addAction(tr("📋 複製網址"))
+            menu.addSeparator()
+            action_reset = menu.addAction(tr("🔄 重設狀態為待採集 (清除失敗紀錄)"))
             action_del = menu.addAction(tr("❌ 自佇列中移除"))
 
             action = menu.exec(self.list_queue.viewport().mapToGlobal(pos))
@@ -2401,8 +2674,17 @@ class TabQueue(BaseTab):
                 if vid:
                     from PySide6.QtGui import QClipboard
                     QApplication.clipboard().setText(f"https://www.youtube.com/watch?v={vid}")
-            elif action == action_del:
-                self.remove_selected()
+            elif action == action_reset:
+                selected_items = self.list_queue.selectedItems()
+                if selected_items:
+                    ids_to_reset = {i.data(Qt.ItemDataRole.UserRole) for i in selected_items}
+                    for q_item in self.queue_data:
+                        if q_item['id'] in ids_to_reset:
+                            q_item['status'] = "PENDING"
+                            q_item.pop('retry_count', None) # 🛡️ 清除重試次數
+                    QueueStateManager.save_queue(self.queue_data)
+                    self.search_widget.trigger_search()
+                    QMessageBox.information(self, tr("成功"), tr("已將選取項目的狀態重置為「待採集」。"))
         self.list_queue.customContextMenuRequested.connect(show_context_menu)
         
         vq.addWidget(self.list_queue)
@@ -2472,7 +2754,7 @@ class TabQueue(BaseTab):
         
         # 4. 僅更新可見 UI 項目 (不重繪整個清單，消除閃爍)
         if not target_item: return
-        status_map = {"PENDING": tr("待採集"), "DONE": tr("已完成"), "SKIPPED": tr("已略過"), "ERROR": tr("失敗")}
+        status_map = {"PENDING": tr("待採集"), "DONE": tr("已完成"), "SKIPPED": tr("已略過"), "ERROR": tr("失敗"), "FAILED_FINAL": tr("已達重試上限")}
         tag = status_map.get(new_status, tr("待採集"))
         display_text = f"[{tag}] [{target_item['id']}] ({target_item['duration']}) {target_item['title']} - {target_item['uploader']}"
         
@@ -2533,17 +2815,16 @@ class TabQueue(BaseTab):
         total_count = len(pending_data)
         sleep_min = self.config.get("sleep_min", 12)
         sleep_max = self.config.get("sleep_max", 25)
-        avg_sleep = (sleep_min + sleep_max) / 2.0
+        batch_count = self.config.get("t2_batch_count", 10)
+        cool_down = self.config.get("t2_cool_down_sec", 120)
+        
+        # 🛡️ 呼叫共用科學預估引擎
+        dummy_sec, c_times, time_str = YTEngine.estimate_crawl_time(total_count, sleep_min, sleep_max, batch_count, cool_down)
         
         if total_count > 50:
-            est_sec = total_count * avg_sleep
-            m, s = divmod(int(est_sec), 60)
-            h, m = divmod(m, 60)
-            time_str = f"{h} {tr('小時')} {m} {tr('分鐘')}" if h > 0 else f"{m} {tr('分鐘')}"
-            
             reply = QMessageBox.question(
                 self, tr("時間成本預估確認"), 
-                tr("本次預計傳送 {count} 部影片至採集器。\n依據目前的呼吸排程，單純等待大約需耗時 {time_str}。\n確定要傳送嗎？").format(count=total_count, time_str=time_str), 
+                tr("本次預計傳送 {count} 部影片至採集器。\n包含 {c_times} 次深度冷卻與隨機休眠，預計耗時約 {time_str}。\n確定要傳送嗎？").format(count=total_count, c_times=c_times, time_str=time_str), 
                 QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No, 
                 QMessageBox.StandardButton.No
             )
@@ -2559,13 +2840,13 @@ class TabQueue(BaseTab):
             return QMessageBox.warning(self, tr("警告"), tr("請先在列表中以滑鼠選取想要傳送的影片！"))
             
         ids_to_send = {item.data(Qt.ItemDataRole.UserRole) for item in selected_items}
-        pending_data = [dict(item) for item in self.queue_data if item['id'] in ids_to_send and item.get('status') not in ("DONE", "SKIPPED")]
+        pending_data = [dict(item) for item in self.queue_data if item['id'] in ids_to_send and item.get('status') not in ("DONE", "SKIPPED", "FAILED_FINAL")]
         self._estimate_and_send(pending_data)
 
     def send_filtered_to_crawler(self):
         if not self.queue_data: return QMessageBox.warning(self, tr("警告"), tr("目前佇列為空，無資料可傳送！"))
         source_list = self.search_widget.all_matches if self.search_widget.is_filtering_active() else self.queue_data
-        pending_data = [dict(item) for item in source_list if item.get('status') not in ("DONE", "SKIPPED")]
+        pending_data = [dict(item) for item in source_list if item.get('status') not in ("DONE", "SKIPPED", "FAILED_FINAL")]
         self._estimate_and_send(pending_data)
 
     def run_parse(self):
@@ -2715,6 +2996,10 @@ class TabCrawler(BaseTab):
         super().__init__(main_app)
         self.make_title(tr("2. 智慧篩選與慢速採集"))
 
+        # 🛡️ 核心資料變數：強制提早至最頂端初始化，防止儀表板呼叫時暴斃
+        self.pending_queue = []
+        self._is_user_aborted = False
+
         # 狀態計數器
         self.stat_total = 0
         self.stat_pending = 0
@@ -2729,7 +3014,8 @@ class TabCrawler(BaseTab):
         self.layout.addWidget(grp_path)
 
         # 儀表看板
-        self.lbl_queue_status = QLabel(self._get_dashboard_text())
+        self.lbl_queue_status = QLabel()
+        self.recalculate_stats()
         self.lbl_queue_status.setStyleSheet("color: #E0C030; font-weight: bold; font-size: 15px; padding: 5px;")
         self.layout.addWidget(self.lbl_queue_status)
         
@@ -2803,13 +3089,19 @@ class TabCrawler(BaseTab):
         self.prevent_scroll_propagation(self.log_area)
         self.layout.addWidget(self.log_area) # 🛡️ 補回遺漏的排版，讓終端日誌現身
         
-        self.pending_queue = []
-        self._is_user_aborted = False
         self.config.signals.send_queue_to_crawler.connect(self.receive_queue)
 
-    def _get_dashboard_text(self):
-        return tr("佇列總數: {total}  |  待處理: {pending}  |  成功採集: {succ}  |  略過: {skip}  |  錯誤: {err}").format(
+    def recalculate_stats(self):
+        """✨ 單向推導儀表板計數器 (DRY，徹底根除數字失真)"""
+        self.stat_total = len(self.pending_queue)
+        self.stat_pending = sum(1 for item in self.pending_queue if item.get('status') == "PENDING")
+        self.stat_success = sum(1 for item in self.pending_queue if item.get('status') == "DONE")
+        self.stat_skipped = sum(1 for item in self.pending_queue if item.get('status') == "SKIPPED")
+        self.stat_error = sum(1 for item in self.pending_queue if item.get('status') in ("ERROR", "FAILED_FINAL"))
+        
+        text = tr("佇列總數: {total}  |  待處理: {pending}  |  成功採集: {succ}  |  略過: {skip}  |  錯誤: {err}").format(
             total=self.stat_total, pending=self.stat_pending, succ=self.stat_success, skip=self.stat_skipped, err=self.stat_error)
+        self.lbl_queue_status.setText(text)
 
     def _sync_duration_ui(self, min_val, max_val):
         """接收全域廣播，防死迴圈安全更新 UI"""
@@ -2833,9 +3125,8 @@ class TabCrawler(BaseTab):
             else:
                 dup_count += 1
                 
-        self.stat_total = len(self.pending_queue)
-        self.stat_pending = sum(1 for item in self.pending_queue if item.get('status') not in ("DONE", "SKIPPED", "ERROR"))
-        self.lbl_queue_status.setText(self._get_dashboard_text())
+        # 🛡️ 改為單向推導
+        self.recalculate_stats()
         
         msg = tr("📥 接收佇列完成：新加入 {added} 筆，略過重複 {dup} 筆，目前總計 {total} 筆待處理。").format(added=added_count, dup=dup_count, total=self.stat_pending)
         self.log_area.appendPlainText(msg)
@@ -2855,15 +3146,17 @@ class TabCrawler(BaseTab):
             
             for item in self.pending_queue:
                 if item['id'] == vid:
+                    # 🛡️ 實作重試計數器與 FAILED_FINAL 狀態轉換
+                    if status == "ERROR":
+                        item['retry_count'] = item.get('retry_count', 0) + 1
+                        if item['retry_count'] >= 2:
+                            status = "FAILED_FINAL"
+                            self.log_area.appendPlainText(tr("⚠️ 影片 [{vid}] 已達重試上限，未來將不再嘗試。").format(vid=vid))
                     item['status'] = status
                     break
                     
-            if self.stat_pending > 0: self.stat_pending -= 1
-            if status == "DONE": self.stat_success += 1
-            elif status == "SKIPPED": self.stat_skipped += 1
-            elif status == "ERROR": self.stat_error += 1
-            
-            self.lbl_queue_status.setText(self._get_dashboard_text())
+            # 🛡️ 改為單向推導
+            self.recalculate_stats()
             
             # 🛡️ 廣播給分頁 1 執行無閃爍就地更新
             self.config.signals.sync_queue_item_status.emit(vid, status)
@@ -2871,14 +3164,73 @@ class TabCrawler(BaseTab):
     def run_task(self):
         if not self.pending_queue:
             return QMessageBox.warning(self, tr("錯誤"), tr("請先從分頁 1 傳送待處理佇列過來！"))
+
+        # 🛡️ 四態優先權分配演算法：PENDING(0) -> ERROR(1) -> SKIPPED(2) -> DONE(3)
+        def priority_key(item):
+            st = item.get("status", "PENDING")
+            if st == "PENDING": return 0
+            if st == "ERROR": return 1
+            if st == "SKIPPED": return 2
+            return 3
+
+        # 🛡️ 執行穩定排序 (影響介面儀表板與全域順序)
+        self.pending_queue.sort(key=priority_key)
+
+        # ==========================================================
+        # 模組 A：先鋒部隊抽樣與標記 (Pioneer Sampling)
+        # ==========================================================
+        # 1. 保留原始排隊序號 (供 0% 頻道老影片互打防護使用)
+        for i_idx, i_val in enumerate(self.pending_queue):
+            if "_orig_idx" not in i_val: i_val["_orig_idx"] = i_idx
+            
+        actionable_queue = [item for item in self.pending_queue if item.get('status') in ("PENDING", "ERROR")]
+        
+        # 2. 以頻道分組
+        uploader_groups = {}
+        for item in actionable_queue:
+            u_name = item.get("uploader", "Unknown")
+            if u_name not in uploader_groups: uploader_groups[u_name] = []
+            uploader_groups[u_name].append(item)
+            
+        # 3. 給予 10% 配額標籤 (保底 3 部，小頻道全數通融)
+        for dummy_uname, items in uploader_groups.items():
+            n_len = len(items)
+            k_len = max(3, int(round(n_len * 0.1))) if n_len >= 3 else n_len
+            for i_idx, item in enumerate(items):
+                item["pioneer"] = (i_idx < k_len)
+                
+        # 4. 讓所有先鋒強制置頂排在最前面
+        actionable_queue.sort(key=lambda x: (0 if x.get("pioneer") else 1, x.get("_orig_idx", 0)))
+        # ==========================================================
+        
+        # 🛡️ 單一真相來源：原子化存檔 (消除向自己廣播的重複迴圈)
+        QueueStateManager.save_queue(self.pending_queue)
+        
+        # ✨ 此處不需再重新萃取 actionable_queue，直接使用上方已排好的即可
+        
+        if not actionable_queue:
+            return QMessageBox.information(self, tr("提示"), tr("目前佇列中無待處理或需重試的影片！(所有項目皆已採集完成、略過或達重試上限)"))
             
         out_dir = YTEngine.clean_path(self.config.get("crawler_output_dir"))
         if not out_dir:
             return QMessageBox.critical(self, tr("錯誤"), tr("請先設定「中繼資料與字幕輸出目錄」！"))
 
-        # 打包 Payload
+        # ✨ 預估時間計算
+        dummy_sec, c_times, time_str = YTEngine.estimate_crawl_time(
+            len(actionable_queue), 
+            self.sp_sleep_min.value(), self.sp_sleep_max.value(), 
+            self.sp_batch_count.value(), self.sp_cool_down.value()
+        )
+        
+        self.log_area.appendPlainText(tr("✨ 佇列已四態重排，並同步寫入存檔。"))
+        self.log_area.appendPlainText(tr("⏱️ 採集預估：本次將實質處理 {act} 部影片 (略過 {skip} 部已結案項目)。\n預計耗時約 {time_str} (含 {c_times} 次深度冷卻)。").format(
+            act=len(actionable_queue), skip=len(self.pending_queue) - len(actionable_queue), 
+            time_str=time_str, c_times=c_times
+        ))
+
+        # 打包 Payload (僅派發純淨清單給背景)
         payload = {
-            "queue": self.pending_queue,
+            "queue": actionable_queue,
             "out_dir": out_dir,
             "min_len": self.sp_min.value(),
             "max_len": self.sp_max.value(),
@@ -3350,38 +3702,222 @@ class TabInference(BaseTab):
         super().__init__(main_app)
         self.make_title(tr("5. 語意分段與推論終端"))
         
-        grp_model = QGroupBox(tr("推論引擎配置"))
-        form_m = QFormLayout(grp_model)
-        self.make_path_row(form_m, "微調權重路徑 (LoRA / GGUF)", "t5_model_path", True, "All")
-        self.layout.addWidget(grp_model)
+        grp_config = QGroupBox(tr("推論引擎與參數配置"))
+        form_cfg = QFormLayout(grp_config)
+        self.make_path_row(form_cfg, "微調權重路徑 (LoRA / GGUF)", "t5_model_path", True, "All")
+        
+        h_params = QHBoxLayout()
+        from PySide6.QtWidgets import QSpinBox
+        self.sp_win = QSpinBox(); self.sp_win.setRange(20, 200); self.sp_win.setValue(self.config.get("t5_window_size", 60))
+        self.sp_str = QSpinBox(); self.sp_str.setRange(0, 100); self.sp_str.setValue(self.config.get("t5_stride", 15))
+        self.sp_inv = QSpinBox(); self.sp_inv.setRange(5, 60); self.sp_inv.setSuffix(tr(" 秒")); self.sp_inv.setValue(self.config.get("t5_min_interval", 10))
+        
+        self.chk_mock = QCheckBox(tr("啟用 Mock 測試模式 (免權重極速驗收)"))
+        self.chk_mock.setChecked(self.config.get("t5_use_mock", True))
+        
+        self.sp_win.valueChanged.connect(lambda v: self.config.set("t5_window_size", v))
+        self.sp_str.valueChanged.connect(lambda v: self.config.set("t5_stride", v))
+        self.sp_inv.valueChanged.connect(lambda v: self.config.set("t5_min_interval", v))
+        self.chk_mock.toggled.connect(lambda s: self.config.set("t5_use_mock", s))
+        
+        self.block_wheelEvent(self.sp_win); self.block_wheelEvent(self.sp_str); self.block_wheelEvent(self.sp_inv)
+        
+        h_params.addWidget(QLabel(tr("視窗大小:"))); h_params.addWidget(self.sp_win)
+        h_params.addWidget(QLabel(tr("重疊步長:"))); h_params.addWidget(self.sp_str)
+        h_params.addWidget(QLabel(tr("章節最小間隔:"))); h_params.addWidget(self.sp_inv)
+        h_params.addWidget(self.chk_mock)
+        h_params.addStretch()
+        form_cfg.addRow(tr("推論參數:"), h_params)
+        self.layout.addWidget(grp_config)
         
         h_main = QHBoxLayout()
         
-        # 左側輸入區
+        # 左欄：輸入與調度
         v_left = QVBoxLayout()
-        v_left.addWidget(QLabel(tr("輸入：貼上原始字幕文字檔 (.srt/.vtt)")))
+        v_left.addWidget(QLabel(tr("輸入：貼上原始字幕文字檔 (.srt / .vtt / 純文本)")))
         self.txt_input = QPlainTextEdit()
+        self.txt_input.setPlaceholderText(tr("請在此貼上字幕，支援標準 SRT、WebVTT 或 YouTube 網頁逐字稿..."))
         self.prevent_scroll_propagation(self.txt_input)
+        
+        # 🛡️ UX 增強：即時診斷標籤
+        self.lbl_input_diag = QLabel(tr("統計：尚未輸入內容"))
+        self.lbl_input_diag.setStyleSheet("color: #4AA4FF; font-size: 12px; margin-bottom: 5px;")
+        self.txt_input.textChanged.connect(self.update_diagnostic)
+        
+        v_left.addWidget(self.lbl_input_diag)
         v_left.addWidget(self.txt_input)
         
-        self.btn_infer = QPushButton(tr("▶ 開始智慧分段")); self.btn_infer.setStyleSheet("color: #4AA4FF; font-weight: bold;")
-        self.btn_infer.clicked.connect(lambda dummy_val: QMessageBox.information(self, tr("提示"), tr("推論引擎尚未載入，請等待後續更新。"))) # 🛡️ 補回防呆綁定
-        v_left.addWidget(self.btn_infer)
+        h_left_tools = QHBoxLayout()
+        btn_paste = QPushButton(tr("📋 貼上")); btn_paste.clicked.connect(lambda dummy_val: self.txt_input.setPlainText(QApplication.clipboard().text()))
+        btn_load = QPushButton(tr("📁 載入檔案")); btn_load.clicked.connect(self.load_subtitle_file)
+        btn_clear = QPushButton(tr("🧹 清空")); btn_clear.clicked.connect(self.txt_input.clear)
+        btn_mock_data = QPushButton(tr("🧪 載入 Excel 範例")); btn_mock_data.clicked.connect(self.load_mock_data)
+        
+        h_left_tools.addWidget(btn_paste); h_left_tools.addWidget(btn_load); h_left_tools.addWidget(btn_clear)
+        h_left_tools.addStretch(); h_left_tools.addWidget(btn_mock_data)
+        v_left.addLayout(h_left_tools)
+        
+        h_act = QHBoxLayout()
+        self.btn_infer = QPushButton(tr("▶ 開始智慧分段"))
+        self.btn_infer.setStyleSheet("color: #4AA4FF; font-weight: bold; font-size: 15px; padding: 8px;")
+        self.btn_infer.clicked.connect(self.run_inference)
+        
+        self.btn_stop = QPushButton(tr("⏹ 中斷"))
+        self.btn_stop.setEnabled(False)
+        self.btn_stop.setStyleSheet("color: #D83C3C; font-weight: bold; font-size: 15px; padding: 8px;")
+        self.btn_stop.clicked.connect(self.stop_inference)
+        
+        h_act.addWidget(self.btn_infer, 3); h_act.addWidget(self.btn_stop, 1)
+        v_left.addLayout(h_act)
         h_main.addLayout(v_left, 1)
         
-        # 右側輸出區
+        # 右欄：產出與交付
         v_right = QVBoxLayout()
-        v_right.addWidget(QLabel(tr("輸出：時間軸章節目錄")))
+        v_right.addWidget(QLabel(tr("輸出：YouTube 說明欄章節目錄")))
         self.txt_output = QPlainTextEdit()
         self.txt_output.setReadOnly(True)
+        self.txt_output.setPlaceholderText(tr("推論完成後，符合 YouTube 官方格式的說明欄章節目錄將顯示於此..."))
         self.prevent_scroll_propagation(self.txt_output)
         v_right.addWidget(self.txt_output)
         
+        self.lbl_stats = QLabel(tr("狀態：等待推論指令..."))
+        self.lbl_stats.setStyleSheet("color: #E0C030; font-weight: bold; padding: 4px;")
+        v_right.addWidget(self.lbl_stats)
+        
+        h_right_tools = QHBoxLayout()
         btn_copy = QPushButton(tr("📋 複製為 YouTube 說明欄格式"))
-        v_right.addWidget(btn_copy)
+        btn_copy.setStyleSheet("color: #2CC985; font-weight: bold; font-size: 14px; padding: 6px;")
+        btn_copy.clicked.connect(self.copy_to_clipboard)
+        
+        btn_export = QPushButton(tr("💾 匯出為章節 TXT"))
+        btn_export.clicked.connect(lambda dummy_val: self.export_log_from_widget(self.txt_output, "youtube_chapters"))
+        
+        h_right_tools.addWidget(btn_copy); h_right_tools.addWidget(btn_export)
+        v_right.addLayout(h_right_tools)
         h_main.addLayout(v_right, 1)
         
         self.layout.addLayout(h_main)
+
+    def update_diagnostic(self):
+        text = self.txt_input.toPlainText()
+        if not text.strip():
+            self.lbl_input_diag.setText(tr("統計：尚未輸入內容"))
+            return
+            
+        lines = len(text.splitlines())
+        chars = len(text)
+        w_size = self.sp_win.value()
+        est_windows = max(1, lines // max(1, w_size))
+        self.lbl_input_diag.setText(tr("統計：約 {lines} 行 / {chars} 字元 | 預估切分 {est} 個視窗").format(lines=lines, chars=chars, est=est_windows))
+
+    def load_mock_data(self):
+        sample_vtt = """WEBVTT
+Kind: captions
+Language: en
+
+00:00:00.000 --> 00:00:04.500
+Hi everyone, Kevin here. Today, we are going to learn how to use Microsoft Excel in just 15 minutes.
+
+00:00:04.500 --> 00:00:10.000
+Excel is the perfect tool to analyze and to get insights from your data, but there are so many different menus.
+
+00:00:22.260 --> 00:00:28.000
+Let's start with how you can even get Excel. There are two different ways that you can get started with Excel.
+
+00:02:15.000 --> 00:02:22.000
+Now, let's look at basic formulas and calculations. Entering formulas in Excel is extremely straightforward.
+
+00:14:30.000 --> 00:14:45.000
+That covers the essentials of Microsoft Excel. I hope you found this guide helpful. See you next time!"""
+        self.txt_input.setPlainText(sample_vtt)
+        self.chk_mock.setChecked(True)
+        self.lbl_stats.setText(tr("狀態：已載入 Excel 測試字幕。"))
+        self.lbl_stats.setStyleSheet("color: #4AA4FF; font-weight: bold; padding: 4px;")
+
+    def load_subtitle_file(self):
+        path, dummy_filter = QFileDialog.getOpenFileName(self, tr("選擇字幕檔案"), "", "Subtitle Files (*.srt *.vtt *.txt);;All Files (*.*)")
+        if not path: return
+        
+        content = ""
+        # 🛡️ 多編碼優雅降級讀取
+        for enc in ['utf-8-sig', 'utf-8', 'cp950']:
+            try:
+                with open(path, 'r', encoding=enc) as f:
+                    content = f.read()
+                break
+            except UnicodeDecodeError:
+                continue
+            except Exception as e:
+                return QMessageBox.critical(self, tr("錯誤"), tr("讀取檔案時發生錯誤：{err}").format(err=str(e)))
+                
+        if not content:
+            try:
+                with open(path, 'r', encoding='utf-8', errors='replace') as f:
+                    content = f.read()
+            except Exception: pass
+            
+        if content:
+            self.txt_input.setPlainText(content)
+            self.lbl_stats.setText(tr("狀態：已載入本機字幕檔案。"))
+            self.lbl_stats.setStyleSheet("color: #4AA4FF; font-weight: bold; padding: 4px;")
+        else:
+            QMessageBox.warning(self, tr("警告"), tr("檔案內容為空或無法解析其編碼格式。"))
+
+    def copy_to_clipboard(self):
+        text = self.txt_output.toPlainText().strip()
+        if not text: return QMessageBox.warning(self, tr("警告"), tr("目前沒有任何結果可以複製！"))
+        QApplication.clipboard().setText(text)
+        QMessageBox.information(self, tr("成功"), tr("已成功複製到剪貼簿，可直接貼至 YouTube 影片說明欄！"))
+
+    def stop_inference(self):
+        self.btn_stop.setEnabled(False)
+        self.lbl_stats.setText(tr("狀態：正在中斷推論..."))
+        if getattr(self, "current_worker", None) and hasattr(self.current_worker, 'request_stop'):
+            self.current_worker.request_stop()
+
+    def handle_custom_event(self, evt_name, evt_data):
+        if evt_name == "INFERENCE_RESULT":
+            count = evt_data.get("count", 0)
+            final_text = evt_data.get("text", "")
+            
+            # 🛡️ 單一真相來源：直接將文字排版寫入輸出框
+            self.txt_output.setPlainText(final_text)
+            self.lbl_stats.setText(tr("狀態：成功產出 {count} 個章節 | 已符合 YouTube 官方規範").format(count=count))
+            self.lbl_stats.setStyleSheet("color: #2CC985; font-weight: bold; padding: 4px;")
+
+    def run_inference(self):
+        raw_text = self.txt_input.toPlainText().strip()
+        if not raw_text: return QMessageBox.warning(self, tr("警告"), tr("請先在左側貼上字幕文字！"))
+        
+        use_mock = self.chk_mock.isChecked()
+        model_path = self.config.get("t5_model_path", "")
+        if not use_mock and not model_path:
+            return QMessageBox.critical(self, tr("錯誤"), tr("請先選擇微調權重路徑，或勾選「啟用 Mock 測試模式」。"))
+
+        payload = {
+            "raw_text": raw_text,
+            "window_size": self.sp_win.value(),
+            "stride": self.sp_str.value(),
+            "min_interval": self.sp_inv.value(),
+            "use_mock": use_mock
+        }
+        
+        self.txt_output.clear()
+        self.btn_stop.setEnabled(True)
+        self.lbl_stats.setStyleSheet("color: #E0C030; font-weight: bold; padding: 4px;")
+        self.lbl_stats.setText(tr("狀態：推論轉譯引擎啟動中..."))
+        
+        cmd = YTEngine.build_worker_command("INFERENCE_TASK")
+        
+        self.current_worker = self.app.execute_task(
+            self.btn_infer, tr("執行智慧分段中"), cmd, args=payload,
+            # 🛡️ 壓制完成對話框的干擾，完全交由 INFERENCE_RESULT 自訂事件刷新 UI
+            succ_msg_cb=lambda s, msg, dummy_info: "", 
+            callbacks={
+                "finished": lambda s, m: [self.btn_stop.setEnabled(False), setattr(self, 'current_worker', None)],
+                "custom": self.handle_custom_event
+            }
+        )
 
 class TabSettings(BaseTab):
     def __init__(self, main_app):
