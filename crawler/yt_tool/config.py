@@ -9,7 +9,7 @@ from PySide6.QtCore import QObject, Signal
 
 from .config_defaults import DEFAULT_TABS
 from .i18n import UI_LANG_DICT
-from .paths import CONFIG_FILE, ESSENTIAL_DIR
+from .paths import CONFIG_FILE, DATA_DIR, ESSENTIAL_DIR, SOFTWARE_DIR
 
 
 class ConfigSignals(QObject):
@@ -41,6 +41,7 @@ class ConfigManager:
         self.load()
 
     def ensure_directories(self):
+        os.makedirs(DATA_DIR, exist_ok=True)
         os.makedirs(os.path.join(ESSENTIAL_DIR, "Languages"), exist_ok=True)
         os.makedirs(os.path.join(ESSENTIAL_DIR, "Templates"), exist_ok=True)
         os.makedirs(os.path.join(ESSENTIAL_DIR, "Binaries"), exist_ok=True)
@@ -93,6 +94,7 @@ class ConfigManager:
         }
 
     def load(self):
+        changed_paths = False
         if os.path.exists(CONFIG_FILE):
             try:
                 # 🛡️ 檔案大小為 0 時視同損壞，交給 except 處理
@@ -109,6 +111,7 @@ class ConfigManager:
                         if "t6_settings" in saved_ids: saved_ids.insert(saved_ids.index("t6_settings"), tid)
                         else: saved_ids.append(tid)
                     self.data["tab_order"] = saved_ids
+                    changed_paths = self._migrate_workspace_paths() or changed_paths
             except Exception:
                 # 🛡️ 檔案損毀自癒：將壞檔備份，並把記憶體內的預設值強制寫入
                 try:
@@ -116,6 +119,9 @@ class ConfigManager:
                 except Exception: pass
                 self.save()
         else:
+            self.save()
+
+        if changed_paths:
             self.save()
         
         ui_lang = str(self.data.get("ui_language", "zh-tw")).strip().lower()
@@ -135,6 +141,29 @@ class ConfigManager:
                     if isinstance(custom_dict, dict):
                         UI_LANG_DICT.update(custom_dict)
             except Exception: pass
+
+    def _migrate_workspace_paths(self):
+        """Move settings that pointed at the old root YTDownload into data/."""
+        old_root = os.path.normcase(os.path.normpath(str(SOFTWARE_DIR.parent / "YTDownload")))
+        new_root = str(DATA_DIR / "YTDownload")
+        changed = False
+        path_keys = (
+            "root_workspace", "t1_root_dir", "t2_root_dir", "t3_root_dir", "t4_root_dir",
+            "crawler_output_dir", "dataset_output_dir", "t2_out_dir", "t3_out_dir",
+        )
+        for key in path_keys:
+            value = self.data.get(key)
+            if not isinstance(value, str) or not value:
+                continue
+            normalized = os.path.normcase(os.path.normpath(value))
+            if normalized == old_root:
+                self.data[key] = new_root
+                changed = True
+            elif normalized.startswith(old_root + os.sep):
+                suffix = os.path.relpath(value, str(SOFTWARE_DIR.parent / "YTDownload"))
+                self.data[key] = os.path.join(new_root, suffix)
+                changed = True
+        return changed
 
     def save_single_key(self, key, value):
         """🛡️ 實作全範圍 RLock，防止多執行緒讀寫產生檔案死鎖"""

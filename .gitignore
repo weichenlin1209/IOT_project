@@ -2,8 +2,4 @@ venv/
 __pycache__/
 *.py[cod]
 
-crawler/YT_Tool_Essential/
-crawler/crawl_history.json
-crawler/channel_history.json
-crawler/current_queue.json
-crawler/*.tmp
+crawler/data/

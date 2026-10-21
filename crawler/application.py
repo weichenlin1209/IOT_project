@@ -126,7 +126,7 @@ class YTEngine:
                 if finish_cb: finish_cb(True, tr("已成功匯出 {count} 筆翻譯樣板至：\n{path}").format(count=len(strings), path=out_dir))
                 return True
             
-            fallback_json = os.path.join(os.getcwd(), ESSENTIAL_DIR, "Languages", "zh-tw.json")
+            fallback_json = os.path.join(ESSENTIAL_DIR, "Languages", "zh-tw.json")
             if os.path.exists(fallback_json):
                 with open(fallback_json, "r", encoding="utf-8-sig") as f:
                     raw_dict = json.load(f)
@@ -997,7 +997,7 @@ def handle_cli_dispatch():
 
                 # 🛡️ 擷取 Payload 帶來的語系設定，為背景處理程序注入多語系字典
                 ui_lang = payload_data.get("ui_language", "zh-tw")
-                lang_file = os.path.join("YT_Tool_Essential", "Languages", f"{ui_lang}.json")
+                lang_file = os.path.join(ESSENTIAL_DIR, "Languages", f"{ui_lang}.json")
                 if os.path.exists(lang_file):
                     try:
                         with open(lang_file, "r", encoding="utf-8") as lf:
@@ -2232,7 +2232,7 @@ class TabSettings(BaseTab):
         
         cb_lang = QComboBox()
         default_langs = ["zh-tw", "en-us"]
-        lang_dir = os.path.join(os.getcwd(), ESSENTIAL_DIR, "Languages")
+        lang_dir = os.path.join(ESSENTIAL_DIR, "Languages")
         if os.path.isdir(lang_dir):
             try:
                 for f in os.listdir(lang_dir):
@@ -2392,7 +2392,7 @@ class TabSettings(BaseTab):
 
     def generate_raw_lang(self):
         source_file = os.path.abspath(__file__)
-        out_dir = os.path.join(os.getcwd(), ESSENTIAL_DIR, "Languages")
+        out_dir = os.path.join(ESSENTIAL_DIR, "Languages")
         success = YTEngine.task_generate_translation_template(source_file, out_dir)
         if success: QMessageBox.information(self, tr("成功"), tr("匯出成功！"))
         else: QMessageBox.critical(self, tr("錯誤"), tr("匯出失敗：找不到 Python 原始碼 (.py)！"))

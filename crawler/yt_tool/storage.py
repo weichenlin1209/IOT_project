@@ -4,12 +4,12 @@ import json
 import os
 import threading
 
-from .paths import SOFTWARE_DIR
+from .paths import DATA_DIR
 
 
 class HistoryManager:
     """歷史紀錄防護總管：負責 crawl_history.json 的原子化讀寫"""
-    HISTORY_FILE = str(SOFTWARE_DIR / "crawl_history.json")
+    HISTORY_FILE = str(DATA_DIR / "crawl_history.json")
     _lock = threading.RLock()
 
     @classmethod
@@ -89,7 +89,7 @@ class HistoryManager:
 
 class QueueStateManager:
     """佇列狀態持久化總管：負責 current_queue.json 的原子化讀寫"""
-    QUEUE_FILE = str(SOFTWARE_DIR / "current_queue.json")
+    QUEUE_FILE = str(DATA_DIR / "current_queue.json")
     _lock = threading.RLock()
 
     @classmethod
@@ -127,7 +127,7 @@ class QueueStateManager:
 
 class ChannelHistoryManager:
     """模組二：頻道級歷史紀錄防護總管 (負責 channel_history.json 原子化讀寫)"""
-    HISTORY_FILE = str(SOFTWARE_DIR / "channel_history.json")
+    HISTORY_FILE = str(DATA_DIR / "channel_history.json")
     _lock = threading.RLock()
 
     @classmethod
