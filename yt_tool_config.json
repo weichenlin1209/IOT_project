@@ -38,5 +38,17 @@
     "t2_exclude_live": true,
     "t2_strict_en": true,
     "t2_batch_count": 10,
-    "t2_cool_down_sec": 120
+    "t2_cool_down_sec": 120,
+    "t3_window_size": 60,
+    "t3_stride": 15,
+    "t3_ratio_pos": 1,
+    "t3_ratio_neg": 1,
+    "t3_noise_filter": true,
+    "t3_compile_mode": "MODE_FULL",
+    "t3_train_ratio": 90,
+    "t5_model_path": "",
+    "t5_window_size": 60,
+    "t5_stride": 15,
+    "t5_min_interval": 10,
+    "t5_use_mock": true
 }
