@@ -2,6 +2,7 @@
 :: 設定編碼為 UTF-8，防止終端機中文亂碼
 chcp 65001 >nul
 color 0A
+cd /d "%~dp0\.."
 
 echo ========================================================
 echo   YT 語意資料採集終端 - 環境建置腳本
@@ -30,11 +31,11 @@ call venv\Scripts\activate
 python -m pip install --upgrade pip
 
 echo [4/4] 安裝爬蟲與介面所需套件...
-pip install -r requirements.txt
+pip install -r crawler\requirements.txt
 
 echo.
 echo ========================================================
 echo ✅ 環境建置順利完成！
-echo 您現在可以雙擊「start_app.bat」來啟動工具了。
+echo 您現在可以雙擊 crawler\run.bat 來啟動工具了。
 echo ========================================================
 pause

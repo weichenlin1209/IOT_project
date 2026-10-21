@@ -1,7 +1,11 @@
 venv/
+__pycache__/
+*.py[cod]
+
 YTDownload/
 channel_history.json
 crawl_history.json
 current_queue.json
 target.txt
 yt_tool_config.json
+crawler/data/
