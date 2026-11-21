@@ -1,12 +1,15 @@
 """Low-coupling utility functions shared by the application and workers."""
 
 import bisect
+import html
 import json
 import os
 import random
 import re
 import shutil
 import urllib.parse
+
+from .i18n import tr
 
 
 def canonicalize_url(url, force_videos=True):
@@ -125,9 +128,17 @@ def seconds_to_timestamp(sec_float, force_hours=False):
     return f"{m:02d}:{s:02d}"
 
 
+CHAPTER_SYSTEM_PROMPT = (
+    "You are an expert video editor. Analyze the subtitle lines and identify where new chapters begin "
+    "by outputting their local line index and a concise title. If no new chapter starts in this segment, output None."
+)
+
+
 def clean_subtitle_text(text, filter_noise=True):
-    """🛡️ 文字純化器：消除不換行空白、連續多餘空白，可選剔除音樂標籤"""
-    cleaned = str(text).replace('\u00a0', ' ').replace('\n', ' ')
+    """🛡️ 文字純化器：解碼 HTML 實體、剝除排版標籤與零寬字元，可選剔除音樂標籤"""
+    cleaned = html.unescape(str(text))
+    cleaned = re.sub(r'</?[a-zA-Z][^>]*>|<\d{1,2}:\d{2}[^>]*>', '', cleaned)
+    cleaned = cleaned.replace('\u200b', '').replace('\ufeff', '').replace('\u00a0', ' ').replace('\n', ' ')
     if filter_noise:
         # 移除 [Music], [Applause], ♪ 等標籤
         cleaned = re.sub(r'\[.*?\]', '', cleaned)
@@ -150,7 +161,8 @@ def align_chapters_to_subtitles(chapters, subtitles):
         
         # 防呆：避免章節太過密集對齊到同一行
         if target_idx not in alignment:
-            alignment[target_idx] = chap.get('title', 'Untitled Chapter')
+            clean_title = clean_subtitle_text(chap.get('title', ''), filter_noise=False)
+            alignment[target_idx] = clean_title if clean_title else 'Untitled Chapter'
             
     return alignment
 
@@ -200,9 +212,16 @@ def search_queue_advanced(params, queue_data):
 
 
 def slice_video_to_chunks(video_data, window_size, stride, ratio_pos, ratio_neg, filter_noise):
-    """✨ 雙軌滑動視窗切分：支援 X:Y 動態相對抽樣與邊界防護"""
-    subtitles = video_data.get('subtitles', [])
+    """✨ 雙軌滑動視窗切分：先純化過濾再對齊，杜絕跳號斷層與章節吞噬"""
+    raw_subtitles = video_data.get('subtitles', [])
     chapters = video_data.get('chapters', [])
+    if not raw_subtitles: return []
+
+    subtitles = []
+    for sub in raw_subtitles:
+        clean_text = clean_subtitle_text(sub.get('text', ''), filter_noise)
+        if clean_text:
+            subtitles.append({"start": sub.get('start', 0.0), "text": clean_text})
     if not subtitles: return []
 
     alignment = align_chapters_to_subtitles(chapters, subtitles)
@@ -210,57 +229,44 @@ def slice_video_to_chunks(video_data, window_size, stride, ratio_pos, ratio_neg,
     total_subs = len(subtitles)
     step = max(1, window_size - stride)
 
-    sys_prompt = "You are an expert video editor. Analyze the subtitle lines and identify where new chapters begin by outputting their local line index and a concise title. If no new chapter starts in this segment, output None."
-
     for start_idx in range(0, total_subs, step):
         end_idx = min(start_idx + window_size, total_subs)
         chunk_subs = subtitles[start_idx:end_idx]
-        
         user_content_lines = []
         assistant_lines = []
         has_chapter = False
 
         for local_idx, sub in enumerate(chunk_subs):
             global_idx = start_idx + local_idx
-            clean_text = clean_subtitle_text(sub.get('text', ''), filter_noise)
-            if not clean_text: continue
-            user_content_lines.append(f"[{local_idx}] {clean_text}")
-            
+            user_content_lines.append(f"[{local_idx}] {sub['text']}")
             if global_idx in alignment:
                 has_chapter = True
                 assistant_lines.append(f"[{local_idx}] {alignment[global_idx]}")
 
         if not user_content_lines: continue
-
         user_content = "\n".join(user_content_lines)
         assistant_content = "\n".join(assistant_lines) if has_chapter else "None"
-
         chunk_obj = {
             "messages": [
-                {"role": "system", "content": sys_prompt},
+                {"role": "system", "content": CHAPTER_SYSTEM_PROMPT},
                 {"role": "user", "content": user_content},
                 {"role": "assistant", "content": assistant_content}
             ]
         }
-        
-        # 🛡️ 步驟 1：分類暫存 (攜帶原始索引確保排序)
+
         if has_chapter: pos_chunks.append((start_idx, chunk_obj))
         else: neg_chunks.append((start_idx, chunk_obj))
-        
         if end_idx >= total_subs: break
 
-    # 🛡️ 步驟 2：動態相對配比抽樣 (X : Y)
     final_chunks = list(pos_chunks)
     if len(pos_chunks) > 0:
         target_neg_count = round(len(pos_chunks) * (ratio_neg / max(1, ratio_pos)))
         sampled_neg = random.sample(neg_chunks, min(target_neg_count, len(neg_chunks)))
         final_chunks.extend(sampled_neg)
     else:
-        # 影片完全無章節時，安全保留最多 Y 個負樣本
         sampled_neg = random.sample(neg_chunks, min(ratio_neg, len(neg_chunks)))
         final_chunks.extend(sampled_neg)
 
-    # 🛡️ 步驟 3：還原時間軸原始順序
     final_chunks.sort(key=lambda x: x[0])
     return [c[1] for c in final_chunks]
 
@@ -323,3 +329,117 @@ def sanitize_and_cluster_chapters(predicted_chapters, min_interval=10):
         output_lines.append(f"{ts_str} - {cluster['title']}")
         
     return "\n".join(output_lines), clusters
+
+
+
+def parse_raw_subtitles_text(raw_text):
+    """✨ 強健的多格式字幕解析器：支援 SRT、VTT 與網頁純文字"""
+    parsed = []
+    lines = str(raw_text or "").lstrip('\ufeff').splitlines()
+    time_pattern = re.compile(r'((?:\d{1,2}:)?\d{1,2}:\d{2}(?:[.,]\d+)?)(?:\s*-->\s*|\s+)?')
+    current_start = -1.0
+    current_text = []
+
+    def flush_cue():
+        if current_start >= 0 and current_text:
+            clean_t = clean_subtitle_text(" ".join(current_text), filter_noise=True)
+            if clean_t and (not parsed or clean_t != parsed[-1]["text"]):
+                parsed.append({"start": current_start, "duration": 0.0, "text": clean_t})
+
+    for line in lines:
+        line = line.strip()
+        if (
+            not line
+            or line.isdigit()
+            or line in ("WEBVTT", "NOTE", "STYLE")
+            or line.startswith(("WEBVTT ", "Kind:", "Language:", "NOTE ", "STYLE "))
+        ):
+            continue
+
+        match = time_pattern.search(line)
+        if match and (match.start() == 0 or '-->' in line):
+            flush_cue()
+            current_text = []
+            current_start = timestamp_to_seconds(match.group(1))
+            if '-->' not in line:
+                remain_text = line[match.end():].strip()
+                if remain_text and not re.match(r'^(?:\d{1,2}:)?\d{1,2}:\d{2}(?:[.,]\d+)?$', remain_text):
+                    current_text.append(remain_text)
+        elif current_start >= 0:
+            current_text.append(line)
+
+    flush_cue()
+    return parsed
+
+
+def map_predictions_to_timestamps(predictions_text, subtitles, window_offset, local_count=None):
+    """✨ 反向精準查表：將模型預測的行號轉換回真實秒數"""
+    results = []
+    pattern = re.compile(r'\[(\d+)\]\s*(.+)')
+    for line in predictions_text.splitlines():
+        match = pattern.search(line)
+        if match:
+            local_idx = int(match.group(1))
+            if local_count is not None and not (0 <= local_idx < local_count):
+                continue
+            raw_title = match.group(2).strip()
+            title = re.sub(r'^[\s*"\'#]+|[\s*"\'#]+$', "", raw_title).strip()
+            if not title:
+                title = tr("未命名章節")
+            global_idx = window_offset + local_idx
+            if 0 <= global_idx < len(subtitles):
+                target_sec = subtitles[global_idx]['start']
+                results.append({"start_time": target_sec, "title": title, "global_idx": global_idx})
+    return results
+
+
+
+def is_hub_repo_id(path_str):
+    """判定字串是否為標準 Hugging Face Hub Repo ID (owner/repo)"""
+    raw = str(path_str or "").strip(' "\'')
+    return (
+        bool(raw)
+        and not os.path.isabs(raw)
+        and ":" not in raw
+        and "\\" not in raw
+        and not raw.startswith((".", "/"))
+        and raw.count("/") == 1
+        and all(part.strip() for part in raw.split("/", 1))
+    )
+
+
+def clean_model_ref(path_str):
+    """統一淨化模型參考：完整 Hub ID 保留正斜線，其餘路徑正規化"""
+    raw = str(path_str or "").strip(' "\'')
+    if not raw:
+        return ""
+    if is_hub_repo_id(raw) and not os.path.exists(raw):
+        return raw
+    return clean_path(raw)
+
+
+def resolve_pad_token(tokenizer):
+    """安全設定 pad_token：優先尋找不與 eos_token 衝突的填充標記，避免訓練遮罩結束符"""
+    if getattr(tokenizer, "pad_token", None) is not None:
+        return tokenizer.pad_token
+
+    eos_tok = getattr(tokenizer, "eos_token", None)
+    vocab = {}
+    try:
+        if hasattr(tokenizer, "get_vocab"):
+            vocab = tokenizer.get_vocab() or {}
+    except Exception:
+        vocab = {}
+
+    for candidate in ("<|finetune_right_pad_id|>", "<|pad|>", "<pad>"):
+        if candidate in vocab and candidate != eos_tok:
+            tokenizer.pad_token = candidate
+            return candidate
+
+    unk_tok = getattr(tokenizer, "unk_token", None)
+    if unk_tok and unk_tok != eos_tok:
+        tokenizer.pad_token = unk_tok
+        return unk_tok
+
+    tokenizer.pad_token = eos_tok
+    return eos_tok

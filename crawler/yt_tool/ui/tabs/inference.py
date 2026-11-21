@@ -23,34 +23,47 @@ class TabInference(BaseTab):
     def __init__(self, main_app):
         super().__init__(main_app)
         self.make_title(tr("5. 語意分段與推論終端"))
-        
+        self._is_user_aborted = False
+
         grp_config = QGroupBox(tr("推論引擎與參數配置"))
         form_cfg = QFormLayout(grp_config)
-        self.make_path_row(form_cfg, "微調權重路徑 (LoRA / GGUF)", "t5_model_path", True, "All")
-        
+        self.edit_model_path = self.make_path_row(
+            form_cfg, "微調權重目錄 (LoRA Adapter / HF 模型)", "t5_model_path", False, "All",
+            sync_type="inference_model", placeholder="指向 final_model、Checkpoints 目錄或 HF 模型...",
+            allow_hub_id=True
+        )
+        self.edit_base_override = self.make_path_row(
+            form_cfg, "基礎模型覆寫 (選填，離線用)", "t5_base_model_override", False, "All",
+            placeholder="留空則自動從 adapter_config.json 讀取...",
+            allow_hub_id=True
+        )
+
+        h_hw = QHBoxLayout()
+        self.cb_quant, self.cb_prec = self.create_quant_precision_combos("t5_quantization", "t5_precision")
+        h_hw.addWidget(QLabel(tr("量化模式:"))); h_hw.addWidget(self.cb_quant)
+        h_hw.addWidget(QLabel(tr("運算精度:"))); h_hw.addWidget(self.cb_prec)
+        h_hw.addStretch()
+        form_cfg.addRow(tr("硬體適配:"), h_hw)
+
         h_params = QHBoxLayout()
         self.sp_win = QSpinBox(); self.sp_win.setRange(20, 200); self.sp_win.setValue(self.config.get("t5_window_size", 60))
         self.sp_str = QSpinBox(); self.sp_str.setRange(0, 100); self.sp_str.setValue(self.config.get("t5_stride", 15))
         self.sp_inv = QSpinBox(); self.sp_inv.setRange(5, 60); self.sp_inv.setSuffix(tr(" 秒")); self.sp_inv.setValue(self.config.get("t5_min_interval", 10))
-        
         self.chk_mock = QCheckBox(tr("啟用 Mock 測試模式 (免權重極速驗收)"))
         self.chk_mock.setChecked(self.config.get("t5_use_mock", True))
-        
         self.sp_win.valueChanged.connect(lambda v: self.config.set("t5_window_size", v))
         self.sp_str.valueChanged.connect(lambda v: self.config.set("t5_stride", v))
         self.sp_inv.valueChanged.connect(lambda v: self.config.set("t5_min_interval", v))
         self.chk_mock.toggled.connect(lambda s: self.config.set("t5_use_mock", s))
-        
         self.block_wheelEvent(self.sp_win); self.block_wheelEvent(self.sp_str); self.block_wheelEvent(self.sp_inv)
-        
+        self.bind_window_stride_guard(self.sp_win, self.sp_str)
         h_params.addWidget(QLabel(tr("視窗大小:"))); h_params.addWidget(self.sp_win)
         h_params.addWidget(QLabel(tr("重疊步長:"))); h_params.addWidget(self.sp_str)
         h_params.addWidget(QLabel(tr("章節最小間隔:"))); h_params.addWidget(self.sp_inv)
-        h_params.addWidget(self.chk_mock)
-        h_params.addStretch()
+        h_params.addWidget(self.chk_mock); h_params.addStretch()
         form_cfg.addRow(tr("推論參數:"), h_params)
         self.layout.addWidget(grp_config)
-        
+
         h_main = QHBoxLayout()
         
         # 左欄：輸入與調度
@@ -69,13 +82,13 @@ class TabInference(BaseTab):
         v_left.addWidget(self.txt_input)
         
         h_left_tools = QHBoxLayout()
-        btn_paste = QPushButton(tr("📋 貼上")); btn_paste.clicked.connect(lambda dummy_val: self.txt_input.setPlainText(QApplication.clipboard().text()))
-        btn_load = QPushButton(tr("📁 載入檔案")); btn_load.clicked.connect(self.load_subtitle_file)
-        btn_clear = QPushButton(tr("🧹 清空")); btn_clear.clicked.connect(self.txt_input.clear)
-        btn_mock_data = QPushButton(tr("🧪 載入 Excel 範例")); btn_mock_data.clicked.connect(self.load_mock_data)
+        self.btn_paste = QPushButton(tr("📋 貼上")); self.btn_paste.clicked.connect(lambda dummy_val: self.txt_input.setPlainText(QApplication.clipboard().text()))
+        self.btn_load = QPushButton(tr("📁 載入檔案")); self.btn_load.clicked.connect(self.load_subtitle_file)
+        self.btn_clear = QPushButton(tr("🧹 清空")); self.btn_clear.clicked.connect(self.txt_input.clear)
+        self.btn_mock_data = QPushButton(tr("🧪 載入 Excel 範例")); self.btn_mock_data.clicked.connect(self.load_mock_data)
         
-        h_left_tools.addWidget(btn_paste); h_left_tools.addWidget(btn_load); h_left_tools.addWidget(btn_clear)
-        h_left_tools.addStretch(); h_left_tools.addWidget(btn_mock_data)
+        h_left_tools.addWidget(self.btn_paste); h_left_tools.addWidget(self.btn_load); h_left_tools.addWidget(self.btn_clear)
+        h_left_tools.addStretch(); h_left_tools.addWidget(self.btn_mock_data)
         v_left.addLayout(h_left_tools)
         
         h_act = QHBoxLayout()
@@ -192,9 +205,10 @@ That covers the essentials of Microsoft Excel. I hope you found this guide helpf
 
     def stop_inference(self):
         self.btn_stop.setEnabled(False)
+        self._is_user_aborted = True
         self.lbl_stats.setText(tr("狀態：正在中斷推論..."))
         if getattr(self, "current_worker", None) and hasattr(self.current_worker, 'request_stop'):
-            self.current_worker.request_stop()
+            self.current_worker.request_stop(grace_ms=15000)
 
     def handle_custom_event(self, evt_name, evt_data):
         if evt_name == "INFERENCE_RESULT":
@@ -209,33 +223,72 @@ That covers the essentials of Microsoft Excel. I hope you found this guide helpf
     def run_inference(self):
         raw_text = self.txt_input.toPlainText().strip()
         if not raw_text: return QMessageBox.warning(self, tr("警告"), tr("請先在左側貼上字幕文字！"))
-        
+
         use_mock = self.chk_mock.isChecked()
-        model_path = self.config.get("t5_model_path", "")
+        model_path = self.edit_model_path.text().strip(' "\'')
+        base_override = self.edit_base_override.text().strip(' "\'')
         if not use_mock and not model_path:
-            return QMessageBox.critical(self, tr("錯誤"), tr("請先選擇微調權重路徑，或勾選「啟用 Mock 測試模式」。"))
+            return QMessageBox.critical(self, tr("錯誤"), tr("請先選擇微調權重目錄，或勾選「啟用 Mock 測試模式」。"))
 
         payload = {
             "raw_text": raw_text,
+            "model_path": model_path,
+            "base_model_override": base_override,
+            "quantization": self.cb_quant.currentData(),
+            "precision": self.cb_prec.currentData(),
             "window_size": self.sp_win.value(),
             "stride": self.sp_str.value(),
             "min_interval": self.sp_inv.value(),
-            "use_mock": use_mock
+            "use_mock": use_mock,
+            "ui_language": self.config.get("ui_language", "zh-tw")
         }
-        
+
+        self._is_user_aborted = False
         self.txt_output.clear()
         self.btn_stop.setEnabled(True)
         self.lbl_stats.setStyleSheet("color: #E0C030; font-weight: bold; padding: 4px;")
         self.lbl_stats.setText(tr("狀態：推論轉譯引擎啟動中..."))
-        
         cmd = self.app.engine.build_worker_command("INFERENCE_TASK")
-        
+
+        def on_infer_progress(prog_data):
+            prog_msg = prog_data.get("msg", "")
+            if prog_msg:
+                self.lbl_stats.setText(tr("狀態：{msg}").format(msg=prog_msg))
+
+        def finish_msg_handler(s, d, dummy_i):
+            if getattr(self, "_is_user_aborted", False):
+                self._is_user_aborted = False
+                if s:
+                    self.lbl_stats.setText(str(d) if d else tr("狀態：推論已由使用者安全中斷。"))
+                    return ""
+                self.lbl_stats.setStyleSheet("color: #D83C3C; font-weight: bold; padding: 4px;")
+                self.lbl_stats.setText(tr("狀態：推論已被強制終止。"))
+                return str(d)
+            if not s:
+                self.lbl_stats.setStyleSheet("color: #D83C3C; font-weight: bold; padding: 4px;")
+                self.lbl_stats.setText(tr("狀態：推論執行失敗。"))
+                return str(d)
+            return ""
+
+        def on_infer_log(text):
+            if self.txt_output.toPlainText() or str(text).lstrip().startswith("[STDERR]"):
+                return
+            first_line = next((ln.strip() for ln in str(text).splitlines() if ln.strip()), "")
+            if first_line:
+                self.lbl_stats.setText(tr("狀態：{msg}").format(msg=first_line[:80]))
+
         self.current_worker = self.app.execute_task(
-            self.btn_infer, tr("執行智慧分段中"), cmd, args=payload,
-            # 🛡️ 壓制完成對話框的干擾，完全交由 INFERENCE_RESULT 自訂事件刷新 UI
-            succ_msg_cb=lambda s, msg, dummy_info: "", 
+            [self.btn_infer, self.btn_mock_data, self.btn_paste, self.btn_load, self.btn_clear,
+             self.sp_win, self.sp_str, self.sp_inv, self.chk_mock,
+             self.cb_quant, self.cb_prec, self.edit_model_path, self.edit_base_override],
+            tr("執行智慧分段中"), cmd, args=payload,
+            succ_msg_cb=finish_msg_handler,
             callbacks={
+                "progress": on_infer_progress,
+                "log": on_infer_log,
                 "finished": lambda s, m: [self.btn_stop.setEnabled(False), setattr(self, 'current_worker', None)],
                 "custom": self.handle_custom_event
             }
         )
+        if not self.current_worker:
+            self.btn_stop.setEnabled(False)

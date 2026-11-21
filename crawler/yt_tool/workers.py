@@ -42,7 +42,7 @@ class TaskWorker(QRunnable):
             elif len(args) == 2: self.signals.progress.emit(args[0], args[1], "")
             elif len(args) >= 3: self.signals.progress.emit(args[0], args[1], args[2])
             
-        def fin_cb(success, data, extra=None): 
+        def fin_cb(success, data, extra=None):
             self.signals.finished.emit(success, data, extra)
         
         try:
@@ -65,7 +65,7 @@ class TaskWorker(QRunnable):
 
             self.engine_func(*self.args, prog_cb, fin_cb, **kwargs)
         except Exception as e:
-            fin_cb(False, f"系統執行緒崩潰: {str(e)}", format_exc())
+            fin_cb(False, tr("系統執行緒崩潰: {err}").format(err=str(e)), format_exc())
 
 
 class SubprocessWorker(QObject):
@@ -73,13 +73,14 @@ class SubprocessWorker(QObject):
     progress_updated = Signal(dict)
     log_updated = Signal(str)
     process_finished = Signal(bool, str)
-    custom_event_emitted = Signal(str, dict)
+    custom_event_emitted = Signal(str, object)
 
     def __init__(self, command):
         super().__init__()
         self._is_finished_emitted = False 
         self.stderr_buffer = deque(maxlen=200)
         self.last_done_summary = ""  # ✨ 新增：用於快取 DONE 封包的摘要文字
+        self.last_error_summary = ""
         self.assigned_payload_path = None
         self.process = QProcess()
         self.process.setProgram(command[0])
@@ -93,14 +94,23 @@ class SubprocessWorker(QObject):
     def start(self):
         self.process.start()
 
-    def request_stop(self):
-        """非阻塞中斷請求 (4.0秒優雅退場緩衝)"""
+    def request_stop(self, grace_ms=4000):
+        """非阻塞中斷請求 (預設 4.0 秒優雅退場緩衝，可依任務延長)"""
         if self.process.state() == QProcess.ProcessState.Running:
+            try:
+                grace_ms = int(grace_ms)
+            except (TypeError, ValueError, OverflowError):
+                grace_ms = 4000
+            if grace_ms < 0:
+                grace_ms = 4000
+            grace_ms = min(grace_ms, 2147483647)
             self.write_stdin({"cmd": "STOP"})
-            QTimer.singleShot(4000, self._force_terminate)
+            QTimer.singleShot(grace_ms, self._force_terminate)
 
     def _force_terminate(self):
         """強制拔管防線"""
+        if self._is_finished_emitted:
+            return
         if self.process.state() == QProcess.ProcessState.Running:
             self.process.terminate()
             QTimer.singleShot(1000, self.force_kill)
@@ -114,9 +124,23 @@ class SubprocessWorker(QObject):
         elif evt == "DONE": 
             self.last_done_summary = str(packet.get("data", "")) # ✨ 快取摘要
             self.log_updated.emit(tr("[完成] {msg}").format(msg=self.last_done_summary))
-        elif evt == "ERROR": self.log_updated.emit(tr("[錯誤] {msg}").format(msg=str(packet.get("data", ""))))
+        elif evt == "ERROR":
+            self.last_error_summary = str(packet.get("data", ""))
+            self.log_updated.emit(tr("[錯誤] {msg}").format(msg=self.last_error_summary))
+        elif evt == "STOPPED":
+            self.last_done_summary = str(packet.get("data", ""))
+            self.log_updated.emit(tr("[中止] {msg}").format(msg=self.last_done_summary))
         elif evt == "LOG": self.log_updated.emit(str(packet.get("data", text)))
         else: self.custom_event_emitted.emit(evt, packet.get("data", {}))
+
+    def _cleanup_payload_file(self):
+        """統一清理背景暫存參數檔 (DRY)"""
+        if self.assigned_payload_path and os.path.exists(self.assigned_payload_path):
+            try:
+                os.remove(self.assigned_payload_path)
+            except Exception:
+                pass
+        self.assigned_payload_path = None
 
     def force_kill(self):
         """強勢處理程序樹拔管 (無阻塞)，釋放顯示記憶體與 CPU"""
@@ -143,9 +167,7 @@ class SubprocessWorker(QObject):
                 except Exception:
                     self.process.kill() # 最終退避備案
                 
-        if self.assigned_payload_path and os.path.exists(self.assigned_payload_path):
-            try: os.remove(self.assigned_payload_path)
-            except Exception: pass
+        self._cleanup_payload_file()
 
     def write_stdin(self, command_dict):
         """非同步雙向控制通道：向背景處理程序寫入指令"""
@@ -176,6 +198,7 @@ class SubprocessWorker(QObject):
         err_msg = tr("子處理程序發生系統級錯誤: {err}").format(err=str(error))
         full_err = err_msg + "\n" + "".join(self.stderr_buffer)
         self.log_updated.emit(full_err)
+        self._cleanup_payload_file()
         if not self._is_finished_emitted:
             self._is_finished_emitted = True
             self.process_finished.emit(False, full_err)
@@ -185,9 +208,7 @@ class SubprocessWorker(QObject):
         if self._is_finished_emitted: return 
         self._is_finished_emitted = True
         
-        if self.assigned_payload_path and os.path.exists(self.assigned_payload_path):
-            try: os.remove(self.assigned_payload_path)
-            except Exception: pass
+        self._cleanup_payload_file()
             
         residual_output = self.process.readAllStandardOutput().data()
         try:
@@ -203,7 +224,7 @@ class SubprocessWorker(QObject):
         if success:
             msg = self.last_done_summary if self.last_done_summary else tr("任務成功結束")
         else:
-            msg = tr("任務異常結束，代碼: {code}").format(code=exit_code)
+            msg = self.last_error_summary if self.last_error_summary else tr("任務異常結束，代碼: {code}").format(code=exit_code)
         
         if not success and self.stderr_buffer:
             msg += "\n\n[詳細錯誤追蹤]:\n" + "".join(list(self.stderr_buffer)[-20:])

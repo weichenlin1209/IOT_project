@@ -5,37 +5,49 @@ import os
 import threading
 import time
 
-from PySide6.QtCore import QObject, Signal
-
 from .config_defaults import DEFAULT_TABS
 from .i18n import UI_LANG_DICT
 from .paths import CONFIG_FILE, DATA_DIR, ESSENTIAL_DIR, SOFTWARE_DIR
 
 
-class ConfigSignals(QObject):
-    sync_root_dir = Signal(str)
-    sync_crawler_out = Signal(str)
-    sync_dataset_out = Signal(str)
-    theme_changed = Signal()
-    bg_changed = Signal()
-    language_changed = Signal(str)
-    append_log = Signal(str)
-    sidebar_update_requested = Signal()
-    send_queue_to_crawler = Signal(list)
-    sync_queue_item_status = Signal(str, str)
-    sync_duration_filter = Signal(int, int)
+_QT_SIGNALS_CLS = None
+
+
+def _create_qt_signals():
+    global _QT_SIGNALS_CLS
+    if _QT_SIGNALS_CLS is None:
+        from PySide6.QtCore import QObject, Signal
+
+        class ConfigSignals(QObject):
+            sync_root_dir = Signal(str)
+            sync_crawler_out = Signal(str)
+            sync_dataset_out = Signal(str)
+            theme_changed = Signal()
+            bg_changed = Signal()
+            language_changed = Signal(str)
+            append_log = Signal(str)
+            sidebar_update_requested = Signal()
+            send_queue_to_crawler = Signal(list)
+            sync_queue_item_status = Signal(str, str)
+            sync_duration_filter = Signal(int, int)
+            sync_models_out = Signal(str)
+            sync_inference_model = Signal(str)
+
+        _QT_SIGNALS_CLS = ConfigSignals
+    return _QT_SIGNALS_CLS()
 
 
 class ConfigManager:
-    def __init__(self):
+    def __init__(self, signals=None):
         self.data = self._get_default()
-        self.signals = ConfigSignals()
+        self.signals = signals if signals is not None else _create_qt_signals()
         self._save_lock = threading.RLock() # 使用可重入鎖防死結
         
         # 🛡️ 擴充跨分頁同步群組 (加入未來實用的對照鍵值)
         self.group_root = ["root_workspace", "t1_root_dir", "t2_root_dir", "t3_root_dir", "t4_root_dir"]
         self.group_crawler_out = ["crawler_output_dir", "t2_out_dir"]
         self.group_dataset_out = ["dataset_output_dir", "t3_out_dir"]
+        self.group_models_out = ["t4_output_dir", "t5_model_path"]
         
         self.ensure_directories()
         self.load()
@@ -89,8 +101,27 @@ class ConfigManager:
             "t3_window_size": 60, "t3_stride": 15, 
             "t3_ratio_pos": 1, "t3_ratio_neg": 1, "t3_noise_filter": True,
             "t3_compile_mode": "MODE_FULL", "t3_train_ratio": 90,
+            "t4_model_id": "meta-llama/Llama-3.2-3B-Instruct",
+            "t4_custom_model_path": "",
+            "t4_output_dir": "",
+            "t4_quantization": "4-bit (QLoRA - 最省 VRAM)",
+            "t4_precision": "bfloat16",
+            "t4_optimizer": "paged_adamw_8bit",
+            "t4_dataloader_workers": 0 if os.name == "nt" else 4,
+            "t4_gradient_checkpointing": True,
+            "t4_learning_rate": "2e-4",
+            "t4_epochs": 3,
+            "t4_batch_size": 2,
+            "t4_grad_accum": 4,
+            "t4_max_seq_len": 1024,
+            "t4_lora_r": 16,
+            "t4_lora_alpha": 32,
+            "t4_lora_dropout": 0.05,
             "t5_model_path": "", "t5_window_size": 60, "t5_stride": 15, 
-            "t5_min_interval": 10, "t5_use_mock": True
+            "t5_min_interval": 10, "t5_use_mock": True,
+            "t5_quantization": "4-bit (QLoRA - 最省 VRAM)",
+            "t5_precision": "bfloat16",
+            "t5_base_model_override": ""
         }
 
     def load(self):
@@ -150,6 +181,7 @@ class ConfigManager:
         path_keys = (
             "root_workspace", "t1_root_dir", "t2_root_dir", "t3_root_dir", "t4_root_dir",
             "crawler_output_dir", "dataset_output_dir", "t2_out_dir", "t3_out_dir",
+            "t4_output_dir", "t5_model_path",
         )
         for key in path_keys:
             value = self.data.get(key)
@@ -221,12 +253,27 @@ class ConfigManager:
                         for k in self.group_dataset_out: self.data[k] = new_dataset
                         self.signals.sync_dataset_out.emit(new_dataset)
 
+                    new_models = os.path.join(value, "Trained_Models", "Checkpoints")
+                    current_models = self.data.get("t4_output_dir", "")
+                    if not current_models or os.path.basename(os.path.dirname(os.path.normpath(current_models))) == "Trained_Models":
+                        self.data["t4_output_dir"] = new_models
+                        self.signals.sync_models_out.emit(new_models)
+
+                    current_t5 = self.data.get("t5_model_path", "")
+                    if not current_t5 or os.path.basename(os.path.dirname(os.path.normpath(current_t5))) == "Trained_Models":
+                        self.data["t5_model_path"] = new_models
+                        self.signals.sync_inference_model.emit(new_models)
+
             elif key in self.group_crawler_out:
                 for k in self.group_crawler_out: self.data[k] = value
                 self.signals.sync_crawler_out.emit(value)
             elif key in self.group_dataset_out:
                 for k in self.group_dataset_out: self.data[k] = value
                 self.signals.sync_dataset_out.emit(value)
+            elif key == "t4_output_dir":
+                for k in self.group_models_out: self.data[k] = value
+                self.signals.sync_models_out.emit(value)
+                self.signals.sync_inference_model.emit(value)
 
         # 🛡️ 智慧多語系熱更新
         if key == "ui_language":

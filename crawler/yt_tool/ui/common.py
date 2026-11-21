@@ -417,7 +417,7 @@ class BaseTab(QWidget):
         lbl.setStyleSheet("font-size: 16px; font-weight: bold; color: #2CC985;")
         self.layout.addWidget(lbl)
 
-    def make_path_row(self, form_layout, label_text, config_key, is_file=False, ftype="All", sync_type=None, placeholder=None):
+    def make_path_row(self, form_layout, label_text, config_key, is_file=False, ftype="All", sync_type=None, placeholder=None, allow_hub_id=False):
         """DRY 核心：一鍵生成路徑綁定表單與跨分頁自動同步，支援副檔名過濾"""
         edit = QLineEdit()
         current_path = str(self.config.get(config_key) or "").strip(' "\'')
@@ -425,7 +425,14 @@ class BaseTab(QWidget):
         edit.setPlaceholderText(tr(placeholder) if placeholder else tr("請輸入對應路徑..."))
         
         def on_text_changed(text):
-            cleaned = core_utils.clean_path(text)
+            raw = str(text).strip(' "\'')
+            if allow_hub_id:
+                if raw.endswith("/") and raw.count("/") == 1 and "\\" not in raw and ":" not in raw and not raw.startswith((".", "/")):
+                    cleaned = raw
+                else:
+                    cleaned = core_utils.clean_model_ref(text)
+            else:
+                cleaned = core_utils.clean_path(text)
             if cleaned != edit.text():
                 # 暫時阻擋訊號，防止修改 text 時又再次觸發自己
                 edit.blockSignals(True)
@@ -458,7 +465,12 @@ class BaseTab(QWidget):
             self.config.signals.sync_crawler_out.connect(lambda p: edit.setText(p) if edit.text() != p else None)
         elif sync_type == "dataset":
             self.config.signals.sync_dataset_out.connect(lambda p: edit.setText(p) if edit.text() != p else None)
-            
+        elif sync_type == "models":
+            self.config.signals.sync_models_out.connect(lambda p: edit.setText(p) if edit.text() != p else None)
+        elif sync_type == "inference_model":
+            self.config.signals.sync_inference_model.connect(lambda p: edit.setText(p) if edit.text() != p else None)
+
+        edit.browse_btn = btn
         return edit
 
     def block_slider_wheel(self, slider):
@@ -482,6 +494,43 @@ class BaseTab(QWidget):
     def block_wheelEvent(self, widget):
         """結界防護：防止下拉選單被滾輪誤改"""
         widget.wheelEvent = lambda event: event.ignore()
+
+    def bind_window_stride_guard(self, win_spin, stride_spin):
+        """🛡️ 防護結界：強制重疊步長小於視窗大小，防止步長退化為 1 行"""
+        orig_max = stride_spin.maximum()
+        def sync_max(w_val):
+            stride_spin.setMaximum(min(orig_max, max(0, int(w_val) - 1)))
+        win_spin.valueChanged.connect(sync_max)
+        sync_max(win_spin.value())
+
+    def create_quant_precision_combos(self, quant_key, prec_key):
+        """✨ DRY 共用工廠：建置多語系安全之量化與運算精度下拉選單"""
+        cb_quant = QComboBox()
+        quant_options = [
+            (tr("4-bit (QLoRA - 最省 VRAM)"), "4-bit (QLoRA - 最省 VRAM)"),
+            (tr("8-bit"), "8-bit"),
+            (tr("None (16-bit 全精度)"), "None (16-bit 全精度)"),
+        ]
+        for display_text, raw_val in quant_options:
+            cb_quant.addItem(display_text, raw_val)
+        saved_quant = str(self.config.get(quant_key, "4-bit (QLoRA - 最省 VRAM)"))
+        q_idx = cb_quant.findData(saved_quant)
+        if q_idx >= 0:
+            cb_quant.setCurrentIndex(q_idx)
+        cb_quant.currentIndexChanged.connect(lambda dummy_idx: self.config.set(quant_key, cb_quant.currentData()))
+        self.block_wheelEvent(cb_quant)
+
+        cb_prec = QComboBox()
+        for display_text, raw_val in [("bfloat16", "bfloat16"), ("float16", "float16")]:
+            cb_prec.addItem(display_text, raw_val)
+        saved_prec = str(self.config.get(prec_key, "bfloat16"))
+        p_idx = cb_prec.findData(saved_prec)
+        if p_idx >= 0:
+            cb_prec.setCurrentIndex(p_idx)
+        cb_prec.currentIndexChanged.connect(lambda dummy_idx: self.config.set(prec_key, cb_prec.currentData()))
+        self.block_wheelEvent(cb_prec)
+
+        return cb_quant, cb_prec
 
     def prevent_scroll_propagation(self, widget):
         """結界防護：防止文字框滾到底時帶動外層視窗捲動"""

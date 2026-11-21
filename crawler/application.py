@@ -5,6 +5,7 @@ ChapterSlm (YT 語意資料採集與 SLM 微調終端)
 """
 
 import os
+import re
 import sys
 import json
 import time
@@ -33,6 +34,7 @@ import queue
 # 第二區：純粹運算核心 (YTEngine - 靜態方法與 NDJSON 封裝)
 # =========================================================================
 class YTEngine:
+    CHAPTER_SYSTEM_PROMPT = core_utils.CHAPTER_SYSTEM_PROMPT
     canonicalize_url = staticmethod(core_utils.canonicalize_url)
     clean_path = staticmethod(core_utils.clean_path)
     is_subpath = staticmethod(core_utils.is_subpath)
@@ -44,6 +46,15 @@ class YTEngine:
     
     @staticmethod
     def get_heavy_task_workers(cfg_val="Auto"): return YTEngine.parse_workers(cfg_val)
+
+    @staticmethod
+    def increment_retry_count(item):
+        try:
+            retry_count = max(0, int(item.get("retry_count", 0)))
+        except (TypeError, ValueError, OverflowError):
+            retry_count = 0
+        item["retry_count"] = retry_count + 1
+        return item["retry_count"]
 
     safe_copy_file = staticmethod(core_utils.safe_copy_file)
     safe_write_bytes = staticmethod(core_utils.safe_write_bytes)
@@ -84,23 +95,41 @@ class YTEngine:
     def task_generate_translation_template(source_file, out_dir, progress_cb=None, finish_cb=None):
         import ast
         try:
-            if source_file and os.path.exists(source_file) and source_file.endswith('.py'):
-                with open(source_file, "r", encoding="utf-8") as f:
-                    tree = ast.parse(f.read())
-                
+            target_files = []
+            if source_file and os.path.exists(source_file):
+                if os.path.isdir(source_file):
+                    for root, dirs, files in os.walk(source_file):
+                        dirs[:] = [d for d in dirs if d not in ("tests", "__pycache__", "data")]
+                        for fname in sorted(files):
+                            if fname.endswith(".py"):
+                                target_files.append(os.path.join(root, fname))
+                elif source_file.endswith(".py"):
+                    target_files.append(source_file)
+
+            if target_files:
                 strings = set()
-                for node in ast.walk(tree):
-                    if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == 'tr':
-                        if node.args and isinstance(node.args[0], ast.Constant) and isinstance(node.args[0].value, str):
-                            strings.add(node.args[0].value)
-                    elif isinstance(node, ast.keyword) and node.arg == 'placeholder':
-                        if isinstance(node.value, ast.Constant) and isinstance(node.value.value, str):
-                            strings.add(node.value.value)
-                    elif isinstance(node, ast.Dict):
-                        for k, v in zip(node.keys, node.values):
-                            if isinstance(k, ast.Constant) and k.value == "name":
-                                if isinstance(v, ast.Constant) and isinstance(v.value, str):
-                                    strings.add(v.value)
+                for py_path in target_files:
+                    with open(py_path, "r", encoding="utf-8") as f:
+                        tree = ast.parse(f.read())
+
+                    for node in ast.walk(tree):
+                        if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == 'tr':
+                            if node.args and isinstance(node.args[0], ast.Constant) and isinstance(node.args[0].value, str):
+                                strings.add(node.args[0].value)
+                        elif isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr == "make_path_row":
+                            if len(node.args) >= 2 and isinstance(node.args[1], ast.Constant) and isinstance(node.args[1].value, str):
+                                strings.add(node.args[1].value)
+                            for kw in node.keywords:
+                                if kw.arg == "label_text" and isinstance(kw.value, ast.Constant) and isinstance(kw.value.value, str):
+                                    strings.add(kw.value.value)
+                        elif isinstance(node, ast.keyword) and node.arg == 'placeholder':
+                            if isinstance(node.value, ast.Constant) and isinstance(node.value.value, str):
+                                strings.add(node.value.value)
+                        elif isinstance(node, ast.Dict):
+                            for k, v in zip(node.keys, node.values):
+                                if isinstance(k, ast.Constant) and k.value == "name":
+                                    if isinstance(v, ast.Constant) and isinstance(v.value, str):
+                                        strings.add(v.value)
                 
                 os.makedirs(out_dir, exist_ok=True)
                 raw_path = os.path.join(out_dir, "raw.json")
@@ -340,7 +369,6 @@ class YTEngine:
     def download_and_extract_subtitles(en_subs, cancel_event=None):
         import urllib.request
         import json
-        import re
 
         json3_url = next((fmt['url'] for fmt in en_subs if fmt.get('ext') == 'json3'), None)
         vtt_url = next((fmt['url'] for fmt in en_subs if fmt.get('ext') == 'vtt' or 'vtt' in fmt.get('url', '')), None)
@@ -367,6 +395,7 @@ class YTEngine:
             except Exception: pass
 
         if vtt_url:
+            parsed = []
             req = urllib.request.Request(vtt_url, headers={'User-Agent': 'Mozilla/5.0'})
             try:
                 with urllib.request.urlopen(req, timeout=5) as response:
@@ -376,37 +405,36 @@ class YTEngine:
                         chunk = response.read(4096)
                         if not chunk: break
                         data_bytes.extend(chunk)
-                lines = data_bytes.decode('utf-8').splitlines()
-                
-                # ✨ 放寬的正規表示式：支援缺漏時數、逗點與點號毫秒，並只擷取時間本體
+                lines = data_bytes.decode('utf-8-sig').splitlines()
                 time_pattern = re.compile(r'((?:\d{1,2}:)?\d{2}:\d{2}(?:[.,]\d+)?)\s*-->\s*((?:\d{1,2}:)?\d{2}:\d{2}(?:[.,]\d+)?)')
-
-                current_start = 0.0
+                current_start = -1.0
                 current_dur = 0.0
                 current_text = []
 
+                def flush_vtt_cue():
+                    if current_start >= 0 and current_text:
+                        clean_t = YTEngine.clean_subtitle_text(" ".join(current_text), filter_noise=False)
+                        if clean_t and (not parsed or clean_t != parsed[-1]["text"]):
+                            parsed.append({"start": current_start, "duration": current_dur, "text": clean_t})
+
                 for line in lines:
                     line = line.strip()
-                    if not line or line.startswith('WEBVTT') or line.startswith('Kind:') or line.startswith('Language:'):
+                    if (
+                        not line or line.isdigit()
+                        or line in ("WEBVTT", "NOTE", "STYLE")
+                        or line.startswith(("WEBVTT ", "Kind:", "Language:", "NOTE ", "STYLE "))
+                    ):
                         continue
-
                     match = time_pattern.search(line)
                     if match:
-                        if current_text:
-                            clean_t = re.sub(r'<[^>]+>', '', " ".join(current_text)).strip()
-                            if clean_t: parsed.append({"start": current_start, "duration": current_dur, "text": clean_t})
-                            current_text = []
-                            
-                        # 🛡️ 貫徹 DRY：直接呼叫公用靜態時間轉換器
+                        flush_vtt_cue()
+                        current_text = []
                         current_start = YTEngine.timestamp_to_seconds(match.group(1))
                         end_sec = YTEngine.timestamp_to_seconds(match.group(2))
                         current_dur = max(0.0, end_sec - current_start)
-                    elif '-->' not in line:
+                    elif '-->' not in line and current_start >= 0:
                         current_text.append(line)
-                        
-                if current_text:
-                    clean_t = re.sub(r'<[^>]+>', '', " ".join(current_text)).strip()
-                    if clean_t: parsed.append({"start": current_start, "duration": current_dur, "text": clean_t})
+                flush_vtt_cue()
                 return parsed
             except Exception: pass
 
@@ -502,13 +530,13 @@ class YTEngine:
                         yd = yield_map.get(x.get("uploader", "Unknown"), 0.0)
                         tier = 0 if yd >= 0.2 else 1
                         is_err = 1 if x.get("status") == "ERROR" else 0
-                        return (tier, -yd, is_err, x.get("_orig_idx", 999999))
+                        return (is_err, tier, -yd, x.get("_orig_idx", 999999))
                     remain.sort(key=s_key)
                     queue_list[current_idx + 1:] = remain
 
         ydl_opts = {
             'quiet': True, 'no_warnings': True, 'ignoreerrors': True,
-            'skip_download': True, 'writesubtitles': True, 'subtitleslangs': ['en', 'en-US', 'en-GB', 'en-CA']
+            'skip_download': True, 'writesubtitles': True, 'writeautomaticsub': (not strict_en), 'subtitleslangs': ['en', 'en-US', 'en-GB', 'en-CA']
         }
 
         cookie_file_path = os.path.join(ESSENTIAL_DIR, "Binaries", "cookies.txt")
@@ -584,13 +612,14 @@ class YTEngine:
                     chapters = info.get('chapters')
                     if not chapters or len(chapters) < min_chapters:
                         reason = tr("章節數量不足 (<{min_chapters})").format(min_chapters=min_chapters)
-                        emit_cb("LOG", tr("[錯誤] {log} {reason}").format(log=base_log, reason=reason))
+                        emit_cb("LOG", tr("[略過] {log} {reason}").format(log=base_log, reason=reason))
                         update_item_status(vid, "SKIPPED", idx, is_success=False)
                         HistoryManager.record_status(vid, "SKIPPED_NO_CHAPTERS", reason)
                         continue
 
-                    subs = info.get('subtitles', {})
-                    en_subs = subs.get('en', []) or subs.get('en-US', []) or subs.get('en-GB', [])
+                    subs = info.get('subtitles') or {}
+                    sub_sources = (subs,) if strict_en else (subs, info.get('automatic_captions') or {})
+                    en_subs = next((src[lang] for src in sub_sources for lang in ydl_opts['subtitleslangs'] if src.get(lang)), [])
                     if strict_en and not en_subs:
                         reason = tr('無純人工英文字幕')
                         emit_cb("LOG", tr("[略過] ") + f"{base_log} {reason}")
@@ -654,7 +683,10 @@ class YTEngine:
                     emit_cb("LOG", tr("[錯誤] {log} {err}").format(log=base_log, err=str(e)))
                     update_item_status(vid, "ERROR", idx, is_success=False)
 
-        emit_cb("DONE", tr("採集作業迴圈已結束"))
+        if cancel_event.is_set():
+            emit_cb("STOPPED", tr("採集作業已由使用者手動安全中斷。"))
+        else:
+            emit_cb("DONE", tr("採集作業迴圈已結束"))
 
     clean_subtitle_text = staticmethod(core_utils.clean_subtitle_text)
     align_chapters_to_subtitles = staticmethod(core_utils.align_chapters_to_subtitles)
@@ -671,7 +703,6 @@ class YTEngine:
         out_dir = payload.get("out_dir", "")
         window_size = payload.get("window_size", 60)
         stride = payload.get("stride", 15)
-        neg_ratio = payload.get("neg_ratio", 25)
         filter_noise = payload.get("filter_noise", True)
 
         if not raw_dir or not out_dir: return emit_cb("ERROR", tr("目錄路徑未設定！"))
@@ -719,9 +750,8 @@ class YTEngine:
                 chunks = YTEngine.slice_video_to_chunks(video_data, window_size, stride, ratio_pos, ratio_neg, filter_noise)
                 
                 if chunks:
-                    with open(chunk_file, "w", encoding="utf-8") as cf:
-                        for chunk in chunks:
-                            cf.write(json.dumps(chunk, ensure_ascii=False) + "\n")
+                    chunks_payload = "\n".join(json.dumps(chunk, ensure_ascii=False) for chunk in chunks) + "\n"
+                    YTEngine.safe_write_bytes(chunk_file, chunks_payload.encode("utf-8"))
                     
                     state_data[vid] = {
                         "title": video_data.get("title", ""),
@@ -743,8 +773,11 @@ class YTEngine:
                 emit_cb("LOG", tr("[錯誤] 解析 {file} 失敗: {err}").format(file=os.path.basename(file_path), err=str(e)))
 
         YTEngine.safe_write_bytes(state_file, json.dumps(state_data, ensure_ascii=False, indent=2).encode("utf-8"))
-        emit_cb("DONE", tr("切塊作業完成！共新增 {count} 份影片切塊。").format(count=newly_built))
         emit_cb("UPDATE_DASHBOARD", state_data)
+        if cancel_event.is_set():
+            emit_cb("STOPPED", tr("切塊作業已安全中斷！已先保存 {count} 份已完成之影片切塊。").format(count=newly_built))
+        else:
+            emit_cb("DONE", tr("切塊作業完成！共新增 {count} 份影片切塊。").format(count=newly_built))
 
     @staticmethod
     def task_compile_session_worker(payload, emit_cb, cancel_event):
@@ -771,6 +804,8 @@ class YTEngine:
         else:
             # 增量模式 (80% 新資料 + 20% 舊資料抽樣回放)
             new_vids = [vid for vid, info in state_data.items() if info.get("status") == "STAGED"]
+            if not new_vids:
+                return emit_cb("ERROR", tr("增量編譯模式需要至少一部尚未訓練的新影片 (STAGED)！"))
             old_vids = [vid for vid, info in state_data.items() if info.get("status") == "TRAINED"]
             replay_count = max(1, int(len(new_vids) * 0.25))
             replay_vids = random.sample(old_vids, min(replay_count, len(old_vids)))
@@ -789,25 +824,45 @@ class YTEngine:
             split_idx = max(1, int(len(target_vids) * (train_ratio / 100.0)))
             train_vids = target_vids[:split_idx]
             val_vids = target_vids[split_idx:]
-            if not val_vids: val_vids = train_vids[-1:] # 確保驗證集不為空，至少取最後一部
+            if not val_vids: val_vids = [train_vids.pop()] # 確保驗證集不為空且嚴格互斥
 
         emit_cb("LOG", tr("分流計畫：Train={train_cnt} 部, Val={val_cnt} 部").format(train_cnt=len(train_vids), val_cnt=len(val_vids)))
 
         def merge_chunks(vid_list, out_file):
             total_lines = 0
-            with open(out_file, "w", encoding="utf-8") as out_f:
-                for vid in vid_list:
-                    if cancel_event.is_set(): return 0
-                    chunk_path = os.path.join(chunks_dir, f"{vid}.jsonl")
-                    if os.path.exists(chunk_path):
-                        with open(chunk_path, "r", encoding="utf-8") as in_f:
-                            content = in_f.read()
-                            out_f.write(content)
-                            total_lines += content.count('\n')
-            return total_lines
+            tmp_file = f"{out_file}.tmp"
+            try:
+                with open(tmp_file, "w", encoding="utf-8") as out_f:
+                    for vid in vid_list:
+                        if cancel_event.is_set():
+                            return None
+                        chunk_path = os.path.join(chunks_dir, f"{vid}.jsonl")
+                        if os.path.exists(chunk_path):
+                            with open(chunk_path, "r", encoding="utf-8") as in_f:
+                                content = in_f.read()
+                                out_f.write(content)
+                                total_lines += content.count('\n')
+                os.replace(tmp_file, out_file)
+                return total_lines
+            except Exception:
+                if os.path.exists(tmp_file):
+                    try: os.remove(tmp_file)
+                    except Exception: pass
+                raise
 
         train_chunks = merge_chunks(train_vids, os.path.join(session_dir, "train.jsonl"))
+        if train_chunks is None or cancel_event.is_set():
+            if os.path.exists(os.path.join(session_dir, "train.jsonl.tmp")):
+                try: os.remove(os.path.join(session_dir, "train.jsonl.tmp"))
+                except Exception: pass
+            return emit_cb("STOPPED", tr("編譯作業已由使用者安全中斷。"))
+
         val_chunks = merge_chunks(val_vids, os.path.join(session_dir, "val.jsonl"))
+        if val_chunks is None or cancel_event.is_set():
+            if os.path.exists(os.path.join(session_dir, "val.jsonl.tmp")):
+                try: os.remove(os.path.join(session_dir, "val.jsonl.tmp"))
+                except Exception: pass
+            return emit_cb("STOPPED", tr("編譯作業已由使用者安全中斷。"))
 
         # 產出統計報告
         summary = {
@@ -833,64 +888,8 @@ class YTEngine:
     timestamp_to_seconds = staticmethod(core_utils.timestamp_to_seconds)
     seconds_to_timestamp = staticmethod(core_utils.seconds_to_timestamp)
 
-    @staticmethod
-    def parse_raw_subtitles_text(raw_text):
-        """✨ 強健的多格式字幕解析器：支援 SRT、VTT 與網頁純文字"""
-        import re
-        parsed = []
-        lines = raw_text.splitlines()
-        time_pattern = re.compile(r'((?:\d{1,2}:)?\d{1,2}:\d{2}(?:[.,]\d+)?)(?:\s*-->\s*|\s+)?')
-        
-        current_start = -1.0
-        current_text = []
-
-        for line in lines:
-            line = line.strip()
-            if not line or line.isdigit() or line.startswith('WEBVTT') or line.startswith('Kind:') or line.startswith('Language:'):
-                continue
-
-            match = time_pattern.search(line)
-            if match and (match.start() == 0 or '-->' in line):
-                if current_start >= 0 and current_text:
-                    clean_t = YTEngine.clean_subtitle_text(" ".join(current_text), filter_noise=True)
-                    if clean_t: parsed.append({"start": current_start, "duration": 0.0, "text": clean_t})
-                    current_text = []
-                current_start = YTEngine.timestamp_to_seconds(match.group(1))
-                
-                # 🛡️ WebVTT 防禦：若該行有箭頭，剩餘文字絕對是排版標籤，直接拋棄
-                if '-->' not in line:
-                    remain_text = line[match.end():].strip()
-                    if remain_text and not re.match(r'^(?:\d{1,2}:)?\d{1,2}:\d{2}(?:[.,]\d+)?$', remain_text):
-                        current_text.append(remain_text)
-            else:
-                if current_start >= 0:
-                    current_text.append(line)
-                    
-        if current_start >= 0 and current_text:
-            clean_t = YTEngine.clean_subtitle_text(" ".join(current_text), filter_noise=True)
-            if clean_t: parsed.append({"start": current_start, "duration": 0.0, "text": clean_t})
-            
-        return parsed
-
-    @staticmethod
-    def map_predictions_to_timestamps(predictions_text, subtitles, window_offset):
-        """✨ 反向精準查表：將模型預測的行號轉換回真實秒數"""
-        import re
-        results = []
-        pattern = re.compile(r'\[(\d+)\]\s*(.+)')
-        for line in predictions_text.splitlines():
-            match = pattern.search(line)
-            if match:
-                local_idx = int(match.group(1))
-                raw_title = match.group(2).strip()
-                title = re.sub(r'^[\s*\"\'#]+|[\s*\"\'#]+$', "", raw_title).strip()
-                if not title: title = tr("未命名章節")
-                
-                global_idx = window_offset + local_idx
-                if 0 <= global_idx < len(subtitles):
-                    target_sec = subtitles[global_idx]['start']
-                    results.append({"start_time": target_sec, "title": title, "global_idx": global_idx})
-        return results
+    parse_raw_subtitles_text = staticmethod(core_utils.parse_raw_subtitles_text)
+    map_predictions_to_timestamps = staticmethod(core_utils.map_predictions_to_timestamps)
 
     @staticmethod
     def task_inference_worker(payload, emit_cb, cancel_event):
@@ -902,6 +901,10 @@ class YTEngine:
         stride = payload.get("stride", 15)
         min_interval = payload.get("min_interval", 10)
         use_mock = payload.get("use_mock", True)
+
+        if not use_mock:
+            emit_cb("ERROR", tr("真實權重推論引擎尚未載入實作，目前僅支援勾選 Mock 測試模式。"))
+            sys.exit(1)
         
         if not raw_text.strip(): 
             emit_cb("ERROR", tr("未提供任何字幕文字！"))
@@ -940,18 +943,20 @@ class YTEngine:
             else:
                 model_output = "None"
             
-            mapped_chaps = YTEngine.map_predictions_to_timestamps(model_output, subtitles, chunk["window_offset"])
+            mapped_chaps = YTEngine.map_predictions_to_timestamps(
+                model_output, subtitles, chunk["window_offset"], local_count=chunk["local_count"]
+            )
             all_predicted_chapters.extend(mapped_chaps)
 
         if cancel_event.is_set(): 
-            emit_cb("ERROR", tr("推論作業已由使用者中斷。"))
-            sys.exit(1)
+            emit_cb("STOPPED", tr("推論作業已由使用者安全中斷。"))
+            sys.exit(0)
 
         emit_cb("LOG", tr("執行 YouTube 規範防禦與重疊聚類..."))
         final_text, final_clusters = YTEngine.sanitize_and_cluster_chapters(all_predicted_chapters, min_interval)
 
-        emit_cb("DONE", final_text)
         emit_cb("INFERENCE_RESULT", {"text": final_text, "count": len(final_clusters)})
+        emit_cb("DONE", tr("推論完成，共產出 {count} 個章節。").format(count=len(final_clusters)))
 
 WINDOWS_JOB_OBJECT = None  # 🛡️ 宣告於頂層，確保生命週期與應用程式一致
 
@@ -966,8 +971,13 @@ def handle_cli_dispatch():
     if cli_args.worker_mode:
         def worker_main(task_type, payload_path):
             """純命令列背景工作站，具備 Nuitka 無主控台防護與持久化迴圈"""
+            multiprocessing.freeze_support()
+            has_fatal_error = False
             # 🛡️ 封裝安全輸出，徹底杜絕 Nuitka GUI 模式下 sys.stdout 為 None 造成的閃退
             def safe_emit(evt, data):
+                nonlocal has_fatal_error
+                if evt == "ERROR":
+                    has_fatal_error = True
                 if sys.stdout is not None:
                     try:
                         sys.stdout.write(json.dumps({"event": evt, "data": data}, ensure_ascii=False) + "\n")
@@ -1052,8 +1062,18 @@ def handle_cli_dispatch():
                     YTEngine.task_dataset_builder_worker(payload_data, safe_emit, cancel_event)
                 elif task_type == "DATASET_COMPILE_TASK":
                     YTEngine.task_compile_session_worker(payload_data, safe_emit, cancel_event)
+                elif task_type == "TRAINING_TASK":
+                    from .yt_tool import trainer
+                    trainer.task_training_worker(payload_data, safe_emit, cancel_event)
                 elif task_type == "INFERENCE_TASK":
-                    YTEngine.task_inference_worker(payload_data, safe_emit, cancel_event)
+                    if payload_data.get("use_mock", True):
+                        YTEngine.task_inference_worker(payload_data, safe_emit, cancel_event)
+                    else:
+                        from .yt_tool import inferencer
+                        inferencer.task_real_inference_worker(payload_data, safe_emit, cancel_event)
+
+                if has_fatal_error:
+                    sys.exit(1)
 
             except Exception as e:
                 safe_emit("ERROR", f"Worker Fatal Error: {str(e)}")
@@ -1062,6 +1082,8 @@ def handle_cli_dispatch():
 
         worker_main(cli_args.task_type, cli_args.payload_file)
         sys.exit(0)
+
+multiprocessing.freeze_support()
 
 # 🛡️ 提前執行攔截：若命中 Worker 模式，在此處即刻進入背景迴圈並退出，絕對不觸碰 PySide6
 if "--worker-mode" in sys.argv:
@@ -1079,7 +1101,7 @@ from PySide6.QtWidgets import (
 )
 from PySide6.QtCore import Qt, QObject, Signal, QRunnable, QThreadPool, QProcess, QTimer, QPoint, QEvent, QUrl
 from PySide6.QtGui import QFont, QColor, QPainter, QPolygon, QFontDatabase, QIcon, QDesktopServices
-from .yt_tool.config import ConfigManager, ConfigSignals
+from .yt_tool.config import ConfigManager
 from .yt_tool.workers import SubprocessWorker, TaskWorker, WorkerSignals
 
 # =========================================================================
@@ -1134,6 +1156,7 @@ class TabQueue(BaseTab):
     def __init__(self, main_app):
         super().__init__(main_app)
         self.make_title(tr("1. 來源解析與任務佇列"))
+        self._is_user_aborted = False
 
         # 🛡️ 初始化記憶體儲存區，並自動載入持久化檔案
         self.queue_data = QueueStateManager.load_queue()
@@ -1219,6 +1242,9 @@ class TabQueue(BaseTab):
         def show_context_menu(pos):
             item = self.list_queue.itemAt(pos)
             if not item: return
+            if not item.isSelected():
+                self.list_queue.clearSelection()
+                item.setSelected(True)
             menu = QMenu(self)
             action_open = menu.addAction(tr("🌐 開啟影片網頁"))
             action_copy = menu.addAction(tr("📋 複製網址"))
@@ -1245,6 +1271,8 @@ class TabQueue(BaseTab):
                     QueueStateManager.save_queue(self.queue_data)
                     self.search_widget.trigger_search()
                     QMessageBox.information(self, tr("成功"), tr("已將選取項目的狀態重置為「待採集」。"))
+            elif action == action_del:
+                self.remove_selected()
         self.list_queue.customContextMenuRequested.connect(show_context_menu)
         
         vq.addWidget(self.list_queue)
@@ -1293,6 +1321,17 @@ class TabQueue(BaseTab):
         # 🛡️ 初始渲染：開啟軟體時立即顯示已存檔的清單
         self.search_widget.update_pagination_ui(self.queue_data, 200)
 
+    def _format_queue_item_text(self, item):
+        status_map = {
+            "PENDING": tr("待採集"),
+            "DONE": tr("已完成"),
+            "SKIPPED": tr("已略過"),
+            "ERROR": tr("失敗"),
+            "FAILED_FINAL": tr("已達重試上限"),
+        }
+        tag = status_map.get(item.get("status", "PENDING"), tr("待採集"))
+        return f"[{tag}] [{item['id']}] ({item['duration']}) {item['title']} - {item['uploader']}"
+
     def update_single_item_status(self, vid, new_status):
         """🛡️ 真相來源同步更新與 UI 就地替換"""
         target_item = None
@@ -1300,6 +1339,10 @@ class TabQueue(BaseTab):
         for item in self.queue_data:
             if item['id'] == vid:
                 item['status'] = new_status
+                if new_status in ("ERROR", "FAILED_FINAL"):
+                    YTEngine.increment_retry_count(item)
+                elif new_status == "DONE":
+                    item.pop('retry_count', None)
                 target_item = item
                 break
                 
@@ -1314,9 +1357,7 @@ class TabQueue(BaseTab):
         
         # 4. 僅更新可見 UI 項目 (不重繪整個清單，消除閃爍)
         if not target_item: return
-        status_map = {"PENDING": tr("待採集"), "DONE": tr("已完成"), "SKIPPED": tr("已略過"), "ERROR": tr("失敗"), "FAILED_FINAL": tr("已達重試上限")}
-        tag = status_map.get(new_status, tr("待採集"))
-        display_text = f"[{tag}] [{target_item['id']}] ({target_item['duration']}) {target_item['title']} - {target_item['uploader']}"
+        display_text = self._format_queue_item_text(target_item)
         
         for i in range(self.list_queue.count()):
             list_item = self.list_queue.item(i)
@@ -1358,6 +1399,7 @@ class TabQueue(BaseTab):
     def stop_parse(self):
         if getattr(self, "current_worker", None) and hasattr(self.current_worker, "request_cancel"):
             self.current_worker.request_cancel()
+            self._is_user_aborted = True
             self.btn_stop_parse.setEnabled(False)
             self.app.status_lbl.setText(tr("正在中斷解析，請稍候..."))
 
@@ -1422,6 +1464,7 @@ class TabQueue(BaseTab):
         # 歸零本次解析的雙軌統計
         self.session_newly_added = 0
         self.session_duplicate_skipped = 0
+        self._is_user_aborted = False
         
         def on_parse_finish(success, session_results, msg):
             self.btn_stop_parse.setEnabled(False)
@@ -1430,7 +1473,8 @@ class TabQueue(BaseTab):
             safe_results = session_results if isinstance(session_results, list) else []
             total_parsed = len(safe_results)
 
-            is_manual_abort = ("安全中斷" in msg or "使用者手動" in msg or "智慧熔斷器" in msg)
+            is_manual_abort = getattr(self, "_is_user_aborted", False)
+            self._is_user_aborted = False
 
             # 情境 A：啟動即失敗 (如無效輸入或模組遺失)
             if not success and total_parsed == 0:
@@ -1502,11 +1546,7 @@ class TabQueue(BaseTab):
         """零延遲 0ms 記憶體切片更新 UI"""
         self.list_queue.clear()
         for item in page_slice:
-            # 格式化顯示字串：[ID] (長度) 標題 - 作者
-            status_map = {"PENDING": tr("待採集"), "DONE": tr("已完成"), "SKIPPED": tr("已略過"), "ERROR": tr("失敗")}
-            tag = status_map.get(item.get('status', 'PENDING'), tr("待採集"))
-            # 格式化顯示字串：[標籤] [ID] (長度) 標題 - 作者
-            display_text = f"[{tag}] [{item['id']}] ({item['duration']}) {item['title']} - {item['uploader']}"
+            display_text = self._format_queue_item_text(item)
             list_item = QListWidgetItem(display_text)
             list_item.setData(Qt.ItemDataRole.UserRole, item['id'])
             # 加入提示框
@@ -1673,22 +1713,35 @@ class TabCrawler(BaseTab):
         self.sp_max.blockSignals(False)
 
     def receive_queue(self, queue_list):
-        existing_ids = {item['id'] for item in self.pending_queue}
+        existing_map = {item['id']: item for item in self.pending_queue}
         added_count = 0
+        updated_count = 0
         dup_count = 0
-        
+
         for item in queue_list:
-            if item['id'] not in existing_ids:
+            vid = item['id']
+            if vid not in existing_map:
                 self.pending_queue.append(item)
-                existing_ids.add(item['id'])
+                existing_map[vid] = item
                 added_count += 1
             else:
-                dup_count += 1
-                
+                existing_item = existing_map[vid]
+                if item.get("status", "PENDING") == "PENDING" and existing_item.get("status") != "PENDING":
+                    existing_item["status"] = "PENDING"
+                    existing_item.pop("retry_count", None)
+                    existing_item.pop("_orig_idx", None)
+                    existing_item.pop("_p_processed", None)
+                    existing_item.pop("pioneer", None)
+                    updated_count += 1
+                else:
+                    dup_count += 1
+
         # 🛡️ 改為單向推導
         self.recalculate_stats()
-        
+
         msg = tr("📥 接收佇列完成：新加入 {added} 筆，略過重複 {dup} 筆，目前總計 {total} 筆待處理。").format(added=added_count, dup=dup_count, total=self.stat_pending)
+        if updated_count > 0:
+            msg += "\n" + tr("🔄 已將 {updated} 筆既有項目依來源重設為待採集。").format(updated=updated_count)
         self.log_area.appendPlainText(msg)
 
     def stop_task(self):
@@ -1708,8 +1761,8 @@ class TabCrawler(BaseTab):
                 if item['id'] == vid:
                     # 🛡️ 實作重試計數器與 FAILED_FINAL 狀態轉換
                     if status == "ERROR":
-                        item['retry_count'] = item.get('retry_count', 0) + 1
-                        if item['retry_count'] >= 2:
+                        retry_count = YTEngine.increment_retry_count(item)
+                        if retry_count >= 2:
                             status = "FAILED_FINAL"
                             self.log_area.appendPlainText(tr("⚠️ 影片 [{vid}] 已達重試上限，未來將不再嘗試。").format(vid=vid))
                     item['status'] = status
@@ -1724,6 +1777,7 @@ class TabCrawler(BaseTab):
     def run_task(self):
         if not self.pending_queue:
             return QMessageBox.warning(self, tr("錯誤"), tr("請先從分頁 1 傳送待處理佇列過來！"))
+        self._is_user_aborted = False
 
         # 🛡️ 四態優先權分配演算法：PENDING(0) -> ERROR(1) -> SKIPPED(2) -> DONE(3)
         def priority_key(item):
@@ -1752,19 +1806,20 @@ class TabCrawler(BaseTab):
             if u_name not in uploader_groups: uploader_groups[u_name] = []
             uploader_groups[u_name].append(item)
             
-        # 3. 給予 10% 配額標籤 (保底 3 部，小頻道全數通融)
+        # 3. 給予 10% 配額標籤 (僅針對 PENDING 計算先鋒，ERROR 不得插隊)
         for dummy_uname, items in uploader_groups.items():
-            n_len = len(items)
+            pending_items = [it for it in items if it.get("status", "PENDING") == "PENDING"]
+            n_len = len(pending_items)
             k_len = max(3, int(round(n_len * 0.1))) if n_len >= 3 else n_len
-            for i_idx, item in enumerate(items):
+            for i_idx, item in enumerate(pending_items):
                 item["pioneer"] = (i_idx < k_len)
+            for item in items:
+                if item.get("status", "PENDING") != "PENDING":
+                    item["pioneer"] = False
                 
-        # 4. 讓所有先鋒強制置頂排在最前面
-        actionable_queue.sort(key=lambda x: (0 if x.get("pioneer") else 1, x.get("_orig_idx", 0)))
+        # 4. 強制確保 PENDING 永遠優先於 ERROR，內部才依先鋒與原序號排列
+        actionable_queue.sort(key=lambda x: (0 if x.get("status", "PENDING") == "PENDING" else 1, 0 if x.get("pioneer") else 1, x.get("_orig_idx", 0)))
         # ==========================================================
-        
-        # 🛡️ 單一真相來源：原子化存檔 (消除向自己廣播的重複迴圈)
-        QueueStateManager.save_queue(self.pending_queue)
         
         # ✨ 此處不需再重新萃取 actionable_queue，直接使用上方已排好的即可
         
@@ -1782,7 +1837,7 @@ class TabCrawler(BaseTab):
             self.sp_batch_count.value(), self.sp_cool_down.value()
         )
         
-        self.log_area.appendPlainText(tr("✨ 佇列已四態重排，並同步寫入存檔。"))
+        self.log_area.appendPlainText(tr("✨ 佇列已四態重排。"))
         self.log_area.appendPlainText(tr("⏱️ 採集預估：本次將實質處理 {act} 部影片 (略過 {skip} 部已結案項目)。\n預計耗時約 {time_str} (含 {c_times} 次深度冷卻)。").format(
             act=len(actionable_queue), skip=len(self.pending_queue) - len(actionable_queue), 
             time_str=time_str, c_times=c_times
@@ -1817,16 +1872,14 @@ class TabCrawler(BaseTab):
         
         # 🛡️ 修正：傳入的三元 lambda 判斷 success 旗標分流
         def finish_msg_handler(s, d, dummy_i):
-            if s:
-                self._is_user_aborted = False
-                return tr("採集管線已順利完成！所有合格樣本皆已寫入 Datasets_Raw。")
-                
             if getattr(self, "_is_user_aborted", False):
                 self._is_user_aborted = False
-                from PySide6.QtWidgets import QMessageBox
                 QMessageBox.information(self, tr("作業中斷"), tr("採集作業已由使用者手動安全中斷。\n已完成的中繼資料皆已妥善保存。"))
                 return ""
-                
+
+            if s:
+                return tr("採集管線已順利完成！所有合格樣本皆已寫入 Datasets_Raw。")
+
             return tr("採集作業發生異常中斷：{status}").format(status=str(d))
 
         self.current_worker = self.app.execute_task(
@@ -1841,11 +1894,14 @@ class TabCrawler(BaseTab):
                 "custom": self.handle_custom_event 
             }
         )
+        if not self.current_worker:
+            self.btn_stop.setEnabled(False)
 
 class TabDataset(BaseTab):
     def __init__(self, main_app):
         super().__init__(main_app)
         self.make_title(tr("3. 資料清洗與微調集建構"))
+        self._is_user_aborted = False
         
         grp_path = QGroupBox(tr("來源與匯出路徑"))
         form_p = QFormLayout(grp_path)
@@ -1887,6 +1943,7 @@ class TabDataset(BaseTab):
         self.sp_window.valueChanged.connect(lambda v: self.config.set("t3_window_size", v))
         self.sp_stride.valueChanged.connect(lambda v: self.config.set("t3_stride", v))
         self.block_wheelEvent(self.sp_window); self.block_wheelEvent(self.sp_stride)
+        self.bind_window_stride_guard(self.sp_window, self.sp_stride)
         self.block_wheelEvent(self.sp_ratio_pos); self.block_wheelEvent(self.sp_ratio_neg)
 
         form_o.addRow(tr("滑動視窗大小 (行數):"), self.sp_window)
@@ -1905,9 +1962,14 @@ class TabDataset(BaseTab):
         self.cb_mode = QComboBox()
         self.cb_mode.addItem(tr("全量累積編譯 (Full Recompile - 推薦，零災難性遺忘)"), "MODE_FULL")
         self.cb_mode.addItem(tr("經驗回放增量編譯 (Incremental - 混合20%舊資料)"), "MODE_INCREMENTAL")
+        saved_mode_idx = self.cb_mode.findData(self.config.get("t3_compile_mode", "MODE_FULL"))
+        if saved_mode_idx >= 0:
+            self.cb_mode.setCurrentIndex(saved_mode_idx)
+        self.cb_mode.currentIndexChanged.connect(lambda dummy_idx: self.config.set("t3_compile_mode", self.cb_mode.currentData()))
         self.block_wheelEvent(self.cb_mode)
         
-        self.sp_ratio = QSpinBox(); self.sp_ratio.setRange(50, 99); self.sp_ratio.setSuffix(tr("% (Train)")); self.sp_ratio.setValue(90)
+        self.sp_ratio = QSpinBox(); self.sp_ratio.setRange(50, 99); self.sp_ratio.setSuffix(tr("% (Train)")); self.sp_ratio.setValue(self.get_safe_int("t3_train_ratio", 90))
+        self.sp_ratio.valueChanged.connect(lambda v: self.config.set("t3_train_ratio", v))
         self.block_wheelEvent(self.sp_ratio)
         
         form_c.addRow(tr("編譯策略:"), self.cb_mode)
@@ -1942,8 +2004,8 @@ class TabDataset(BaseTab):
 
         # 🛡️ 第二階層：輔助維護與安全工具列
         h_utility_btns = QHBoxLayout()
-        btn_refresh = QPushButton(tr("🔄 掃描並同步狀態"))
-        btn_refresh.clicked.connect(self.refresh_dashboard)
+        self.btn_refresh = QPushButton(tr("🔄 掃描並同步狀態"))
+        self.btn_refresh.clicked.connect(self.refresh_dashboard)
         
         self.btn_export = QPushButton(tr("📤 匯出終端日誌"))
         self.btn_export.clicked.connect(lambda dummy_val: self.export_log_from_widget(self.log_area, "dataset_log"))
@@ -1957,7 +2019,7 @@ class TabDataset(BaseTab):
         self.btn_reset_cache.setStyleSheet("color: #E0C030; font-weight: bold;")
         self.btn_reset_cache.clicked.connect(self.reset_chunks_cache)
 
-        h_utility_btns.addWidget(btn_refresh)
+        h_utility_btns.addWidget(self.btn_refresh)
         h_utility_btns.addWidget(self.btn_export)
         h_utility_btns.addWidget(self.btn_stop)
         h_utility_btns.addStretch() # 🛡️ 高危險動作物理隔離
@@ -1979,15 +2041,23 @@ class TabDataset(BaseTab):
         raw_dir = YTEngine.clean_path(self.config.get("crawler_output_dir"))
         out_dir = YTEngine.clean_path(self.config.get("dataset_output_dir"))
         
+        if not out_dir:
+            self.lbl_dashboard.setText(tr("狀態：尚未設定資料集輸出目錄"))
+            self.list_chunks.clear()
+            return
+        raw_dir_ready = bool(raw_dir) and os.path.isdir(raw_dir)
         raw_vids = set()
-        if os.path.exists(raw_dir):
+        if raw_dir_ready:
             for root, dummy_dirs, files in os.walk(raw_dir):
                 for f in files:
                     if f.endswith(".json"):
                         # 解析檔名擷取 Video ID (假設結尾為 _vid.json)
                         base = os.path.splitext(f)[0]
-                        parts = base.split('_')
-                        if len(parts) > 1: raw_vids.add(parts[-1])
+                        m_vid = re.search(r'_([A-Za-z0-9_-]{11})$', base)
+                        if m_vid:
+                            raw_vids.add(m_vid.group(1))
+                        elif '_' in base:
+                            raw_vids.add(base.rsplit('_', 1)[-1])
                         
         state_file = os.path.join(out_dir, "dataset_state.json")
         chunks_dir = os.path.join(out_dir, "video_chunks")
@@ -2003,7 +2073,7 @@ class TabDataset(BaseTab):
         # 🛡️ 自癒核對邏輯
         keys_to_remove = []
         for vid, info in state_data.items():
-            if vid not in raw_vids:
+            if raw_dir_ready and vid not in raw_vids:
                 keys_to_remove.append(vid)
                 continue
                 
@@ -2024,12 +2094,16 @@ class TabDataset(BaseTab):
             YTEngine.safe_write_bytes(state_file, json.dumps(state_data, ensure_ascii=False, indent=2).encode("utf-8"))
 
         raw_count = len(raw_vids)
-        state_count = len(state_data)
+        state_count = sum(1 for info in state_data.values() if info.get("status") in ("STAGED", "TRAINED"))
         staged_chunks = sum(info.get("chunks_count", 0) for info in state_data.values() if info.get("status") in ("STAGED", "TRAINED"))
-        pending_count = max(0, raw_count - state_count)
+        pending_count = sum(1 for vid in raw_vids if state_data.get(vid, {}).get("status") not in ("STAGED", "TRAINED", "EMPTY"))
         
-        self.lbl_dashboard.setText(tr("原始影片總數: {raw} 部  |  已完成切塊: {state} 部  |  待處理新影片: {pending} 部  |  總可用切塊: {chunks} 塊").format(
-            raw=raw_count, state=state_count, pending=pending_count, chunks=staged_chunks))
+        if raw_dir_ready:
+            self.lbl_dashboard.setText(tr("原始影片總數: {raw} 部  |  已完成切塊: {state} 部  |  待處理新影片: {pending} 部  |  總可用切塊: {chunks} 塊").format(
+                raw=raw_count, state=state_count, pending=pending_count, chunks=staged_chunks))
+        else:
+            self.lbl_dashboard.setText(tr("原始資料目錄未設定或不存在（已保留既有切塊狀態）  |  已完成切塊: {state} 部  |  總可用切塊: {chunks} 塊").format(
+                state=state_count, chunks=staged_chunks))
             
         self.list_chunks.clear()
         for vid, info in state_data.items():
@@ -2050,8 +2124,16 @@ class TabDataset(BaseTab):
     def stop_task(self):
         self.log_area.appendPlainText(tr("使用者請求中止，正在發送訊號..."))
         self.btn_stop.setEnabled(False) 
+        self._is_user_aborted = True
         if getattr(self, "current_worker", None) and hasattr(self.current_worker, 'request_stop'):
             self.current_worker.request_stop()
+
+    def _dataset_finish_msg(self, s, d, dummy_i):
+        if getattr(self, "_is_user_aborted", False):
+            self._is_user_aborted = False
+            QMessageBox.information(self, tr("作業中斷"), str(d) if d else tr("作業已由使用者安全中斷。"))
+            return ""
+        return str(d) if d else ""
 
     def show_context_menu(self, pos):
         """✨ 單片重切控制選單與檔案探尋"""
@@ -2103,6 +2185,9 @@ class TabDataset(BaseTab):
                 QMessageBox.warning(self, tr("警告"), tr("找不到該檔案：\n{path}").format(path=chunk_file))
 
         elif action == action_reset:
+            if getattr(self, "current_worker", None):
+                QMessageBox.warning(self, tr("警告"), tr("背景作業正在執行中，請先中斷或等待作業完成後再重置單片狀態。"))
+                return
             state_file = os.path.join(out_dir, "dataset_state.json")
             try:
                 if os.path.exists(chunk_file): os.remove(chunk_file)
@@ -2110,6 +2195,7 @@ class TabDataset(BaseTab):
                     with open(state_file, "r", encoding="utf-8") as f: state_data = json.load(f)
                     if vid in state_data:
                         state_data[vid]["status"] = "UNPROCESSED"
+                        state_data[vid]["chunks_count"] = 0
                         YTEngine.safe_write_bytes(state_file, json.dumps(state_data, ensure_ascii=False, indent=2).encode("utf-8"))
                 self.log_area.appendPlainText(tr("已移除單片快取並重置狀態：{vid}").format(vid=vid))
                 self.refresh_dashboard()
@@ -2127,6 +2213,8 @@ class TabDataset(BaseTab):
         if reply == QMessageBox.StandardButton.No: return
         
         out_dir = YTEngine.clean_path(self.config.get("dataset_output_dir"))
+        if not out_dir:
+            return QMessageBox.warning(self, tr("警告"), tr("尚未設定資料集匯出目錄，無法執行重置操作！"))
         chunks_dir = os.path.join(out_dir, "video_chunks")
         session_dir = os.path.join(out_dir, "active_session")
         state_file = os.path.join(out_dir, "dataset_state.json")
@@ -2165,22 +2253,26 @@ class TabDataset(BaseTab):
             "raw_dir": raw_dir, "out_dir": out_dir,
             "window_size": self.sp_window.value(), "stride": self.sp_stride.value(),
             "ratio_pos": self.sp_ratio_pos.value(), "ratio_neg": self.sp_ratio_neg.value(),
-            "filter_noise": self.chk_noise.isChecked()
+            "filter_noise": self.chk_noise.isChecked(),
+            "ui_language": self.config.get("ui_language", "zh-tw")
         }
         
+        self._is_user_aborted = False
         self.btn_stop.setEnabled(True)
         self.log_area.appendPlainText(tr("🚀 啟動清洗與切塊管線..."))
         cmd = YTEngine.build_worker_command("DATASET_BUILD_TASK")
         
         self.current_worker = self.app.execute_task(
-            [self.btn_build, self.btn_compile, self.btn_reset_cache], tr("執行切塊中"), cmd, args=payload,
-            succ_msg_cb=lambda s, msg, dummy_info: msg,
+            [self.btn_build, self.btn_compile, self.btn_reset_cache, self.btn_refresh], tr("執行切塊中"), cmd, args=payload,
+            succ_msg_cb=self._dataset_finish_msg,
             callbacks={
                 "log": self.log_area.appendPlainText,
                 "finished": lambda s, m: [self.btn_stop.setEnabled(False), setattr(self, 'current_worker', None)],
                 "custom": self.handle_custom_event
             }
         )
+        if not self.current_worker:
+            self.btn_stop.setEnabled(False)
 
     def run_compile_session(self):
         out_dir = YTEngine.clean_path(self.config.get("dataset_output_dir"))
@@ -2189,21 +2281,26 @@ class TabDataset(BaseTab):
         payload = {
             "out_dir": out_dir,
             "mode": self.cb_mode.currentData(),
-            "train_ratio": self.sp_ratio.value()
+            "train_ratio": self.sp_ratio.value(),
+            "ui_language": self.config.get("ui_language", "zh-tw")
         }
         
+        self._is_user_aborted = False
         self.btn_stop.setEnabled(True)
         self.log_area.appendPlainText(tr("📦 啟動動態編譯組裝器..."))
         cmd = YTEngine.build_worker_command("DATASET_COMPILE_TASK")
         
         self.current_worker = self.app.execute_task(
-            [self.btn_build, self.btn_compile, self.btn_reset_cache], tr("編譯訓練集中"), cmd, args=payload,
-            succ_msg_cb=lambda s, msg, dummy_info: msg,
+            [self.btn_build, self.btn_compile, self.btn_reset_cache, self.btn_refresh], tr("編譯訓練集中"), cmd, args=payload,
+            succ_msg_cb=self._dataset_finish_msg,
             callbacks={
                 "log": self.log_area.appendPlainText,
-                "finished": lambda s, m: [self.btn_stop.setEnabled(False), setattr(self, 'current_worker', None)]
+                "finished": lambda s, m: [self.btn_stop.setEnabled(False), setattr(self, 'current_worker', None)],
+                "custom": self.handle_custom_event
             }
         )
+        if not self.current_worker:
+            self.btn_stop.setEnabled(False)
 
 from .yt_tool.ui.tabs.training import TabTraining
 
@@ -2246,6 +2343,9 @@ class TabSettings(BaseTab):
 
         def on_lang_change(t):
             new_lang = t.strip().lower()
+            if not new_lang:
+                cb_lang.setCurrentText(self.config.get("ui_language", "zh-tw"))
+                return
             if new_lang != self.config.get("ui_language"):
                 self.config.set("ui_language", new_lang)
                 from PySide6.QtWidgets import QMessageBox
@@ -2257,13 +2357,14 @@ class TabSettings(BaseTab):
                     import sys, os
                     QApplication.quit()
                     # 🛡️ 判斷是否為打包環境，精確重啟
-                    if getattr(sys, "frozen", False):
+                    if getattr(sys, "frozen", False) or ("__compiled__" in globals()):
                         QProcess.startDetached(sys.executable, sys.argv[1:])
                     else:
                         main_script = os.path.join(str(SOFTWARE_DIR.parent), "main.py")
                         QProcess.startDetached(sys.executable, [main_script] + sys.argv[1:])
                     
-        cb_lang.currentTextChanged.connect(on_lang_change)
+        cb_lang.lineEdit().editingFinished.connect(lambda: on_lang_change(cb_lang.currentText()))
+        cb_lang.currentIndexChanged.connect(lambda dummy_idx: on_lang_change(cb_lang.currentText()))
         
         self.block_wheelEvent(cb_lang)
         
@@ -2391,7 +2492,7 @@ class TabSettings(BaseTab):
         QMessageBox.information(self, tr("完成"), tr("設定已成功保存至硬碟。側邊欄已即時更新，切換語系需重啟生效。"))
 
     def generate_raw_lang(self):
-        source_file = os.path.abspath(__file__)
+        source_file = str(SOFTWARE_DIR)
         out_dir = os.path.join(ESSENTIAL_DIR, "Languages")
         success = YTEngine.task_generate_translation_template(source_file, out_dir)
         if success: QMessageBox.information(self, tr("成功"), tr("匯出成功！"))
@@ -2625,8 +2726,15 @@ class YTToolBoxApp(QMainWindow):
     def execute_task(self, btn_or_btns, msg, task_func_or_cmd, args=None, succ_msg_cb=None, callbacks=None, next_tab_id=None, is_chain=False):
         worker = None
         btns = btn_or_btns if isinstance(btn_or_btns, (list, tuple)) else ([btn_or_btns] if btn_or_btns else [])
-        for b in btns: 
-            if b: b.setEnabled(False)
+
+        def set_widgets_enabled(enabled):
+            for b in btns:
+                if b:
+                    b.setEnabled(enabled)
+                    if hasattr(b, "browse_btn") and b.browse_btn:
+                        b.browse_btn.setEnabled(enabled)
+
+        set_widgets_enabled(False)
             
         self.status_lbl.setText(tr("{message}... (準備啟動)").format(message=msg))
         self.pbar.setRange(0, 0)
@@ -2636,8 +2744,7 @@ class YTToolBoxApp(QMainWindow):
         def common_finish(success, extra_data, extra_info, worker_ref, payload_path=None):
             self._active_workers.discard(worker_ref)
             self.pbar.hide()
-            for b in btns: 
-                if b: b.setEnabled(True)
+            set_widgets_enabled(True)
             self.status_lbl.setText(tr("狀態：任務完成！") if success else tr("狀態：發生錯誤已停止。"))
             
             if "finished" in callbacks: callbacks["finished"](success, extra_data)
@@ -2679,6 +2786,8 @@ class YTToolBoxApp(QMainWindow):
                     cmd_copy.extend(["--payload-file", payload_file])
 
                 worker = SubprocessWorker(cmd_copy)
+                if not (getattr(sys, "frozen", False) or ("__compiled__" in globals())):
+                    worker.process.setWorkingDirectory(str(SOFTWARE_DIR.parent))
                 worker.assigned_payload_path = payload_file # 🛡️ 將生命週期綁定給 Worker
                 self._active_workers.add(worker)
                 
@@ -2736,8 +2845,7 @@ class YTToolBoxApp(QMainWindow):
             return worker
             
         except Exception as e:
-            for b in btns: 
-                if b: b.setEnabled(True)
+            set_widgets_enabled(True)
             self.pbar.hide()
             self.status_lbl.setText(tr("狀態：任務啟動失敗。"))
             QMessageBox.critical(self, tr("啟動錯誤"), tr("任務建立失敗：\n{err}").format(err=str(e)))
@@ -2776,8 +2884,6 @@ class YTToolBoxApp(QMainWindow):
         event.accept()
 
 if __name__ == "__main__":
-    multiprocessing.freeze_support()
-
     # 🛡️ 實作 Windows Job Object 安全結界
     if os.name == 'nt':
         import ctypes
