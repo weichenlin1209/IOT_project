@@ -14,7 +14,13 @@ import subprocess
 import textwrap
 import shutil
 import multiprocessing
+from pathlib import Path
 from traceback import format_exc
+from dotenv import load_dotenv
+
+# 載入專案根目錄的本機環境設定；背景工作程序會繼承 HF_TOKEN。
+load_dotenv(Path(__file__).resolve().parents[1] / ".env")
+
 from .yt_tool import core_utils
 from .yt_tool.config_defaults import DEFAULT_TABS
 from .yt_tool.i18n import UI_LANG_DICT, _init_worker, tr
