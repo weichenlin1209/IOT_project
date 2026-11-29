@@ -78,6 +78,8 @@ class SubprocessWorker(QObject):
     def __init__(self, command):
         super().__init__()
         self._is_finished_emitted = False 
+        self._process_group_id = None
+        self._pgid_capture_attempts = 0
         self.stderr_buffer = deque(maxlen=200)
         self.last_done_summary = ""  # ✨ 新增：用於快取 DONE 封包的摘要文字
         self.last_error_summary = ""
@@ -90,9 +92,49 @@ class SubprocessWorker(QObject):
         self.process.readyReadStandardError.connect(self.handle_stderr)
         self.process.finished.connect(self.handle_finished)
         self.process.errorOccurred.connect(self.handle_error)
+        self.process.started.connect(self._capture_process_group)
 
     def start(self):
         self.process.start()
+        QTimer.singleShot(0, self._capture_process_group)
+
+    def _capture_process_group(self):
+        """Record the worker's dedicated POSIX process group for descendant cleanup."""
+        if os.name == "nt" or self._process_group_id is not None:
+            return
+        pid = int(self.process.processId())
+        if pid <= 0:
+            return
+        try:
+            pgid = os.getpgid(pid)
+            if pgid == pid and pgid != os.getpgrp():
+                self._process_group_id = pgid
+                return
+        except OSError:
+            return
+
+        # worker_main calls os.setpgrp() immediately after startup. Retry briefly
+        # because QProcess.started can arrive before that line has run.
+        if self.process.state() == QProcess.ProcessState.Running and self._pgid_capture_attempts < 40:
+            self._pgid_capture_attempts += 1
+            QTimer.singleShot(25, self._capture_process_group)
+
+    def _kill_process_group(self):
+        """Kill the dedicated worker group, even if its leader has already exited."""
+        if os.name == "nt" or not self._process_group_id:
+            return False
+        if self._process_group_id == os.getpgrp():
+            return False
+        try:
+            import signal
+            os.killpg(self._process_group_id, signal.SIGKILL)
+            self._process_group_id = None
+            return True
+        except ProcessLookupError:
+            self._process_group_id = None
+            return False
+        except OSError:
+            return False
 
     def request_stop(self, grace_ms=4000):
         """非阻塞中斷請求 (預設 4.0 秒優雅退場緩衝，可依任務延長)"""
@@ -145,28 +187,23 @@ class SubprocessWorker(QObject):
     def force_kill(self):
         """強勢處理程序樹拔管 (無阻塞)，釋放顯示記憶體與 CPU"""
         from PySide6.QtCore import QProcess
-        if self.process.state() != QProcess.ProcessState.NotRunning:
-            if os.name == 'nt':
+        running = self.process.state() != QProcess.ProcessState.NotRunning
+        if os.name == "nt":
+            if running:
                 try:
                     pid = self.process.processId()
-                    if pid > 0: # 🛡️ 嚴格防呆，防止殺除 PID 0
+                    if pid > 0:  # Guard against accidentally targeting PID 0.
                         CREATE_NO_WINDOW = 0x08000000
                         subprocess.run(["taskkill", "/F", "/T", "/PID", str(pid)], capture_output=True, creationflags=CREATE_NO_WINDOW)
-                except Exception: pass
-            else:
-                try:
-                    pid = self.process.processId()
-                    if pid > 0:
-                        import signal
-                        pgid = os.getpgid(pid)
-                        # 🛡️ 雙重防自殺結界：確保子程序已獨立門戶，且絕對不等於主程式群組
-                        if pgid == pid and pgid != os.getpgrp():
-                            os.killpg(pgid, signal.SIGKILL)
-                        else:
-                            self.process.kill()
                 except Exception:
-                    self.process.kill() # 最終退避備案
-                
+                    self.process.kill()
+        else:
+            group_killed = self._kill_process_group()
+            if running and not group_killed:
+                self.process.kill()
+
+        if running:
+            self.process.waitForFinished(5000)
         self._cleanup_payload_file()
 
     def write_stdin(self, command_dict):
@@ -198,6 +235,10 @@ class SubprocessWorker(QObject):
         err_msg = tr("子處理程序發生系統級錯誤: {err}").format(err=str(error))
         full_err = err_msg + "\n" + "".join(self.stderr_buffer)
         self.log_updated.emit(full_err)
+        self._kill_process_group()
+        if self.process.state() != QProcess.ProcessState.NotRunning:
+            self.process.kill()
+            self.process.waitForFinished(3000)
         self._cleanup_payload_file()
         if not self._is_finished_emitted:
             self._is_finished_emitted = True
@@ -207,6 +248,10 @@ class SubprocessWorker(QObject):
         from PySide6.QtCore import QProcess
         if self._is_finished_emitted: return 
         self._is_finished_emitted = True
+
+        # DataLoader grandchildren can outlive a crashed worker leader. A
+        # naturally completed training worker should already have joined them.
+        self._kill_process_group()
         
         self._cleanup_payload_file()
             

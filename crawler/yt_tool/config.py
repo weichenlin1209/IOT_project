@@ -107,7 +107,7 @@ class ConfigManager:
             "t4_quantization": "4-bit (QLoRA - 最省 VRAM)",
             "t4_precision": "bfloat16",
             "t4_optimizer": "paged_adamw_8bit",
-            "t4_dataloader_workers": 0 if os.name == "nt" else 4,
+            "t4_dataloader_workers": 0 if os.name == "nt" or os.path.exists("/dev/kfd") else 4,
             "t4_gradient_checkpointing": True,
             "t4_learning_rate": "2e-4",
             "t4_epochs": 3,

@@ -1035,7 +1035,7 @@ def handle_cli_dispatch():
                             line = sys.stdin.readline()
                             if line == "":  # 🛡️ 管線斷裂 (EOF)：代表父處理程序已消亡
                                 cancel_event.set()
-                                os._exit(0)
+                                return
                                 
                             input_queue.put(line)
                             try:
@@ -1046,7 +1046,7 @@ def handle_cli_dispatch():
                             except Exception: pass
                     except (ValueError, OSError): # 🛡️ 捕捉 I/O 關閉例外 (連線消亡)
                         cancel_event.set()
-                        os._exit(0)
+                        return
                     except Exception: pass
 
                 listener_thread = threading.Thread(target=listen_stdin, daemon=True)
