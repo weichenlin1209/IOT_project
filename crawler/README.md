@@ -26,13 +26,30 @@ YouTube 來源解析、字幕採集、資料集建構與語意推論工具。
 crawler\setup_env.bat
 ```
 
-### Linux / macOS
+### Linux
+
+在 Linux 上，安裝腳本會依 GPU 裝置自動選擇 ROCm、CUDA 或 CPU。AMD ROCm 會使用 RX 9060 XT 對應的 `gfx1200` wheel；可用 `--rocm`、`--cuda` 或 `--cpu` 指定後端。可透過 `VENV_DIR` 選擇虛擬環境路徑。
 
 ```bash
-python3 -m venv venv
-source venv/bin/activate
-python -m pip install -r crawler/requirements.txt
+bash crawler/setup_env.sh
 ```
+
+AMD ROCm 或獨立環境範例：
+
+```bash
+VENV_DIR="$HOME/.venvs/iot-rocm" bash crawler/setup_env.sh --rocm
+source "$HOME/.venvs/iot-rocm/bin/activate"
+```
+
+RX 9060 XT 的 ROCm 10.2 wheels 已列入安裝設定。Ubuntu 25.10 目前不在 AMD 官方支援作業系統清單中，安裝腳本會警告但仍嘗試安裝；若 GPU 驗證失敗，需檢查主機的 AMD kernel driver 與 ROCm 相容性。
+
+### macOS
+
+```bash
+bash crawler/setup_env.sh
+```
+
+Apple Silicon 會使用 PyTorch MPS；其他 Mac 會使用 CPU 後端。
 
 ## 啟動
 

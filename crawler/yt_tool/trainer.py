@@ -19,6 +19,8 @@ def task_training_worker(payload, emit_cb, cancel_event):
     try:
         emit_cb("LOG", tr("正在初始化深度學習環境 (這可能需要數秒鐘)..."))
         import torch
+        from packaging.version import Version
+        from transformers import __version__ as transformers_version
         from transformers import AutoModelForCausalLM, AutoTokenizer, TrainingArguments, TrainerCallback
         from peft import LoraConfig, get_peft_model, prepare_model_for_kbit_training
         from datasets import load_dataset
@@ -59,13 +61,26 @@ def task_training_worker(payload, emit_cb, cancel_event):
         sys.exit(1)
 
     # 1. 動態解析硬體與精度配置
-    has_cuda = torch.cuda.is_available()
+    has_gpu = torch.cuda.is_available()
     optimizer_name = payload.get("optimizer", "paged_adamw_8bit")
-    if not has_cuda:
+    hip_version = getattr(torch.version, "hip", None)
+    if has_gpu:
+        backend_name = "ROCm/HIP" if hip_version else "CUDA"
+        device_names = ", ".join(
+            torch.cuda.get_device_name(index)
+            for index in range(torch.cuda.device_count())
+        )
+        emit_cb("LOG", tr("🖥️ GPU 加速已啟用：{backend} ({devices})").format(
+            backend=backend_name, devices=device_names
+        ))
+    elif os.name != "nt" and os.path.exists("/dev/kfd") and not hip_version:
+        emit_cb("LOG", tr("⚠️ 偵測到 AMD GPU 裝置節點，但目前 PyTorch 不含 ROCm/HIP 支援；請以 ROCm 專用安裝設定重裝 PyTorch。"))
+
+    if not has_gpu:
         if "4-bit" in quant_mode or "8-bit" in quant_mode or optimizer_name == "paged_adamw_8bit":
-            emit_cb("ERROR", tr("未偵測到可用之 CUDA GPU，無法執行 4-bit/8-bit 量化或 8-bit 優化器訓練。\n請確認已安裝 CUDA 版 PyTorch，或改用 None 全精度搭配 adamw_torch。"))
+            emit_cb("ERROR", tr("未偵測到可用的 GPU 加速器，無法執行 4-bit/8-bit 量化或 8-bit 優化器訓練。\n請確認已安裝與顯示卡相符的 CUDA/ROCm 版 PyTorch，或改用 None 全精度搭配 adamw_torch。"))
             sys.exit(1)
-        emit_cb("LOG", tr("⚠️ 未偵測到 CUDA GPU，自動降級為 CPU float32 訓練（速度極慢，僅建議測試流程）。"))
+        emit_cb("LOG", tr("⚠️ 未偵測到 GPU 加速器，自動降級為 CPU float32 訓練（速度極慢，僅建議測試流程）。"))
         compute_dtype = torch.float32
     else:
         compute_dtype = torch.bfloat16 if payload.get("precision", "bfloat16") == "bfloat16" else torch.float16
@@ -104,13 +119,16 @@ def task_training_worker(payload, emit_cb, cancel_event):
             sys.exit(1)
         tokenizer.padding_side = "right"
             
-        model = AutoModelForCausalLM.from_pretrained(
-            model_id,
-            quantization_config=bnb_config,
-            torch_dtype=compute_dtype,
-            device_map=({"": 0} if torch.cuda.device_count() == 1 else "auto") if has_cuda else "cpu",
-            trust_remote_code=True
-        )
+        model_load_kwargs = {
+            "quantization_config": bnb_config,
+            "device_map": ({"": 0} if torch.cuda.device_count() == 1 else "auto") if has_gpu else "cpu",
+            "trust_remote_code": True,
+        }
+        # Transformers 4.57+ renamed torch_dtype to dtype. Use the current
+        # argument there so a model config declaring BF16 cannot override FP16.
+        dtype_arg = "dtype" if Version(transformers_version) >= Version("4.57.0") else "torch_dtype"
+        model_load_kwargs[dtype_arg] = compute_dtype
+        model = AutoModelForCausalLM.from_pretrained(model_id, **model_load_kwargs)
         
         use_grad_chk = bool(payload.get("gradient_checkpointing", True))
         grad_chk_kwargs = {"use_reentrant": False}
@@ -140,7 +158,7 @@ def task_training_worker(payload, emit_cb, cancel_event):
             task_type="CAUSAL_LM"
         )
         model = get_peft_model(model, peft_config)
-        
+
         # 3. 載入資料集
         emit_cb("LOG", tr("正在載入與映射資料集..."))
         has_val = _has_nonempty_line(val_file)
@@ -192,6 +210,24 @@ def task_training_worker(payload, emit_cb, cancel_event):
         if os.name == "nt" and num_workers > 0:
             num_workers = 0
             emit_cb("LOG", tr("⚠️ Windows 環境下啟用多執行緒 DataLoader 容易觸發處理程序複製死結，已自動強制鎖定為 0。"))
+        elif hip_version and num_workers > 0:
+            num_workers = 0
+            emit_cb("LOG", tr("⚠️ ROCm 模式將 DataLoader 子程序數強制設為 0，避免 HIP/GPU 資源在 Worker 結束後殘留。"))
+
+        emit_cb("LOG", tr(
+            "訓練參數摘要：Epochs={epochs}, Batch Size={batch_size}, Grad Accum={grad_accum}, "
+            "Max Seq Len={max_seq_len}, Precision={precision}, Quantization={quantization}, "
+            "Learning Rate={learning_rate}, DataLoader Workers={workers}"
+        ).format(
+            epochs=payload.get("epochs", 3),
+            batch_size=payload.get("batch_size", 2),
+            grad_accum=payload.get("grad_accum", 4),
+            max_seq_len=payload.get("max_seq_len", 1024),
+            precision=str(compute_dtype).replace("torch.", ""),
+            quantization=quant_mode or "None",
+            learning_rate=payload.get("learning_rate", 2e-4),
+            workers=num_workers,
+        ))
 
         args_kwargs = {
             "output_dir": out_dir,
@@ -297,7 +333,74 @@ def task_training_worker(payload, emit_cb, cancel_event):
         if not use_sft_config:
             trainer_kwargs["max_seq_length"] = max_seq_len
 
+        if hip_version and compute_dtype == torch.float16 and "compute_loss_func" in sft_params:
+            def _rocm_fp16_causal_loss(outputs, labels, num_items_in_batch=None):
+                # TRL's fused LM-head backward can leave BF16 gradients in LoRA
+                # parameters on ROCm. Use the regular causal-LM logits for the
+                # loss; Accelerate's autocast wrapper returns FP32 logits.
+                logits = outputs.logits[..., :-1, :].contiguous()
+                shifted_labels = labels[..., 1:].contiguous().to(logits.device)
+                loss_sum = torch.nn.functional.cross_entropy(
+                    logits.view(-1, logits.size(-1)).float(),
+                    shifted_labels.view(-1),
+                    ignore_index=-100,
+                    reduction="sum",
+                )
+                denominator = num_items_in_batch
+                if denominator is None:
+                    denominator = (shifted_labels != -100).sum()
+                if not torch.is_tensor(denominator):
+                    denominator = torch.tensor(denominator, device=loss_sum.device)
+                return loss_sum / denominator.to(device=loss_sum.device, dtype=loss_sum.dtype).clamp(min=1)
+
+            trainer_kwargs["compute_loss_func"] = _rocm_fp16_causal_loss
+            emit_cb("LOG", tr("⚙️ ROCm FP16 使用標準 causal-LM loss，避免 fused LM head 的 BF16 反向梯度。"))
+
         trainer = SFTTrainer(**trainer_kwargs)
+
+        # TRL casts quantized LoRA adapters to BF16 inside SFTTrainer.__init__.
+        # Keep ROCm FP16 adapter parameters/gradients in FP32 so GradScaler
+        # never receives BF16 gradients from this cast.
+        converted_bf16_adapters = 0
+        if hip_version and compute_dtype == torch.float16:
+            for parameter in trainer.model.parameters():
+                if parameter.requires_grad and parameter.dtype == torch.bfloat16:
+                    parameter.data = parameter.data.to(torch.float32)
+                    converted_bf16_adapters += 1
+        if hip_version and compute_dtype == torch.float16:
+            scaler = trainer.accelerator.scaler
+            if scaler is not None:
+                # The ROCm kernels used by this stack can overflow with the
+                # CUDA GradScaler default of 65536 on BF16-derived gradients.
+                trainer.accelerator.scaler = torch.amp.GradScaler(
+                    "cuda", init_scale=1024.0, growth_interval=200
+                )
+                if getattr(trainer, "optimizer", None) is not None and hasattr(trainer.optimizer, "scaler"):
+                    trainer.optimizer.scaler = trainer.accelerator.scaler
+                emit_cb("LOG", tr("⚙️ ROCm FP16 GradScaler 初始 scale 已調低為 1024。"))
+
+        trainable_dtypes = {}
+        remaining_bf16_trainables = 0
+        for parameter in trainer.model.parameters():
+            if parameter.requires_grad:
+                dtype_name = str(parameter.dtype).replace("torch.", "")
+                trainable_dtypes[dtype_name] = trainable_dtypes.get(dtype_name, 0) + parameter.numel()
+                if parameter.dtype == torch.bfloat16:
+                    remaining_bf16_trainables += 1
+        emit_cb("LOG", tr("可訓練參數 dtype：{dtypes}；ROCm FP16 模式 BF16 adapters→FP32：{count} 個張量").format(
+            dtypes=trainable_dtypes,
+            count=converted_bf16_adapters,
+        ))
+        if hip_version and compute_dtype == torch.float16 and remaining_bf16_trainables:
+            raise RuntimeError(tr("ROCm FP16 訓練仍有 {count} 個 BF16 可訓練參數，已在開始訓練前停止。").format(
+                count=remaining_bf16_trainables
+            ))
+
+        emit_cb("LOG", tr("AMP 設定：fp16={fp16}, bf16={bf16}, mixed_precision={mixed_precision}").format(
+            fp16=training_args.fp16,
+            bf16=training_args.bf16,
+            mixed_precision=training_args.mixed_precision,
+        ))
 
         abort_if_cancelled()
         emit_cb("LOG", tr("🚀 模型準備就緒，開始進行微調訓練..."))

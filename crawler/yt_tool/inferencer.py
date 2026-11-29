@@ -106,20 +106,31 @@ def task_real_inference_worker(payload, emit_cb, cancel_event):
     model = None
     tokenizer = None
     try:
-        has_cuda = torch.cuda.is_available()
-        if has_cuda:
+        has_gpu = torch.cuda.is_available()
+        hip_version = getattr(torch.version, "hip", None)
+        if has_gpu:
+            backend_name = "ROCm/HIP" if hip_version else "CUDA"
+            device_names = ", ".join(
+                torch.cuda.get_device_name(index)
+                for index in range(torch.cuda.device_count())
+            )
+            emit_cb("LOG", tr("🖥️ GPU 加速已啟用：{backend} ({devices})").format(
+                backend=backend_name, devices=device_names
+            ))
             compute_dtype = torch.bfloat16 if precision_mode == "bfloat16" else torch.float16
             if compute_dtype == torch.bfloat16 and not torch.cuda.is_bf16_supported():
                 compute_dtype = torch.float16
                 emit_cb("LOG", tr("⚠️ 目前的顯示卡不支援硬體 bfloat16，推論已自動降級為 float16。"))
             device_map = {"": 0} if torch.cuda.device_count() == 1 else "auto"
         else:
-            emit_cb("LOG", tr("⚠️ 未偵測到 CUDA GPU，將自動降級使用 CPU float32 推論（速度較慢）。"))
+            if os.name != "nt" and os.path.exists("/dev/kfd") and not hip_version:
+                emit_cb("LOG", tr("⚠️ 偵測到 AMD GPU 裝置節點，但目前 PyTorch 不含 ROCm/HIP 支援；請以 ROCm 專用安裝設定重裝 PyTorch。"))
+            emit_cb("LOG", tr("⚠️ 未偵測到 GPU 加速器，將自動降級使用 CPU float32 推論（速度較慢）。"))
             compute_dtype = torch.float32
             device_map = "cpu"
 
         bnb_config = None
-        if has_cuda and BitsAndBytesConfig is not None:
+        if has_gpu and BitsAndBytesConfig is not None:
             if "4-bit" in quant_mode:
                 bnb_config = BitsAndBytesConfig(
                     load_in_4bit=True,

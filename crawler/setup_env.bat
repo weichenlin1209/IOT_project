@@ -30,8 +30,11 @@ echo [3/4] 啟動虛擬環境並更新 pip...
 call venv\Scripts\activate
 python -m pip install --upgrade pip
 
-echo [4/4] 安裝爬蟲與介面所需套件...
+echo [4/4] 安裝 NVIDIA CUDA 訓練套件與應用程式相依套件...
+pip install -r crawler\requirements-cuda.txt
+if %errorlevel% neq 0 exit /b %errorlevel%
 pip install -r crawler\requirements.txt
+if %errorlevel% neq 0 exit /b %errorlevel%
 
 echo.
 echo ========================================================

@@ -1,0 +1,8 @@
+# AMD RDNA 4 gfx1200 (Radeon RX 9060 XT / RX 9060) with ROCm 10.2.
+# ROCm-enabled PyTorch wheels bundle the user-space ROCm runtime.
+--index-url https://stable.repo.amd.com/rocm/whl-next/
+--extra-index-url https://pypi.org/simple
+
+torch[device-gfx1200]==2.15.0+rocm10.2.0
+torchvision[device-gfx1200]==0.29.2+rocm10.2.0
+torchaudio==2.11.1+rocm10.2.0

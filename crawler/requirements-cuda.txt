@@ -1,0 +1,6 @@
+# NVIDIA CUDA backend (used by Windows setup and Linux NVIDIA systems).
+--index-url https://download.pytorch.org/whl/cu128
+
+torch
+torchvision
+torchaudio
