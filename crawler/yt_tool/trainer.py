@@ -5,13 +5,116 @@ Loads heavy ML dependencies ONLY when executed in the background subprocess.
 
 import os
 import inspect
+import json
+import math
 import shutil
 import sys
 from . import core_utils
 from .i18n import tr
 
+
+def token_length_distribution(lengths, max_seq_len):
+    """Summarize untruncated sequence lengths using nearest-rank percentiles."""
+    values = sorted(int(length) for length in lengths)
+    if not values:
+        return {
+            "sample_count": 0,
+            "p50": 0,
+            "p90": 0,
+            "p95": 0,
+            "p99": 0,
+            "max": 0,
+            "max_seq_length": int(max_seq_len),
+            "over_limit_count": 0,
+            "over_limit_rate": 0.0,
+        }
+
+    def percentile(percent):
+        index = max(0, math.ceil(percent * len(values)) - 1)
+        return values[index]
+
+    over_limit = sum(length > max_seq_len for length in values)
+    return {
+        "sample_count": len(values),
+        "p50": percentile(0.50),
+        "p90": percentile(0.90),
+        "p95": percentile(0.95),
+        "p99": percentile(0.99),
+        "max": values[-1],
+        "max_seq_length": int(max_seq_len),
+        "over_limit_count": over_limit,
+        "over_limit_rate": over_limit / len(values),
+    }
+
+
+def checkpoint_strategy_args(has_validation, eval_strategy_key="eval_strategy"):
+    """Build step-based save/eval settings with a best-checkpoint contract."""
+    settings = {
+        eval_strategy_key: "steps" if has_validation else "no",
+        "save_strategy": "steps",
+        "save_steps": 250,
+        "load_best_model_at_end": bool(has_validation),
+    }
+    if has_validation:
+        settings.update({
+            "eval_steps": 250,
+            "metric_for_best_model": "eval_loss",
+            "greater_is_better": False,
+        })
+    return settings
+
+
+def inspect_dataset_token_lengths(dataset, tokenizer, max_seq_len, emit_cb=None):
+    """Inspect full conversational token lengths without modifying the dataset.
+
+    Any sample longer than ``max_seq_len`` is treated as a truncation risk. The
+    trainer aborts rather than allowing the right-truncated assistant target to
+    be silently omitted.
+    """
+    reports = {}
+    for split_name in ("train", "val"):
+        if split_name not in dataset:
+            continue
+        lengths = []
+        split = dataset[split_name]
+        for index, example in enumerate(split, 1):
+            messages = example.get("messages")
+            if not isinstance(messages, list) or not messages:
+                raise ValueError(f"{split_name} split 第 {index} 筆缺少 messages，無法檢查 token 長度")
+            if messages[-1].get("role") != "assistant":
+                raise ValueError(f"{split_name} split 第 {index} 筆末尾不是 assistant 答案")
+            token_ids = tokenizer.apply_chat_template(
+                messages,
+                tokenize=True,
+                add_generation_prompt=False,
+            )
+            if isinstance(token_ids, dict):
+                token_ids = token_ids["input_ids"]
+            if hasattr(token_ids, "shape"):
+                token_length = int(token_ids.shape[-1])
+            else:
+                token_length = len(token_ids)
+            lengths.append(token_length)
+            if emit_cb and index % 5000 == 0:
+                emit_cb("LOG", tr("🔎 Token 長度檢查：{split} {count} 筆... ").format(
+                    split=split_name, count=index
+                ))
+        reports[split_name] = token_length_distribution(lengths, max_seq_len)
+    return reports
+
+
+def _write_training_record(path, record):
+    """Atomically persist the effective settings and preflight findings."""
+    core_utils.safe_write_bytes(
+        path,
+        (json.dumps(record, ensure_ascii=False, indent=2, default=str) + "\n").encode("utf-8"),
+    )
+
+
 def task_training_worker(payload, emit_cb, cancel_event):
     """🚀 工作站四：動態建構 SLM 微調管線 (完全隔離之背景子處理程序)"""
+    training_record = None
+    training_record_path = None
     if not isinstance(payload, dict):
         emit_cb("ERROR", tr("無效的訓練參數配置！"))
         sys.exit(1)
@@ -118,7 +221,86 @@ def task_training_worker(payload, emit_cb, cancel_event):
             emit_cb("ERROR", tr("選用的模型缺少對話範本 (chat_template)，請改用 Instruct 版本模型。"))
             sys.exit(1)
         tokenizer.padding_side = "right"
-            
+
+        max_seq_len = int(payload.get("max_seq_len", 1024))
+        if max_seq_len <= 0:
+            emit_cb("ERROR", tr("max_seq_length 必須大於 0。"))
+            sys.exit(1)
+
+        emit_cb("LOG", tr("正在唯讀檢查訓練集與驗證集的 Token 長度分佈..."))
+        has_val = _has_nonempty_line(val_file)
+        data_files = {"train": train_file}
+        if has_val:
+            data_files["val"] = val_file
+        else:
+            emit_cb("LOG", tr("⚠️ 偵測到 val.jsonl 為空，本次無法進行驗證或最佳 checkpoint 選擇。"))
+        dataset = load_dataset("json", data_files=data_files)
+        token_length_report = inspect_dataset_token_lengths(
+            dataset, tokenizer, max_seq_len, emit_cb=emit_cb
+        )
+        for split_name, stats in token_length_report.items():
+            emit_cb("LOG", tr(
+                "📏 {split} Token 長度：N={count}, P99={p99}, Max={maximum}, "
+                "超過 max_seq_length={limit}：{over} ({rate:.2%})"
+            ).format(
+                split=split_name,
+                count=stats["sample_count"],
+                p99=stats["p99"],
+                maximum=stats["max"],
+                limit=max_seq_len,
+                over=stats["over_limit_count"],
+                rate=stats["over_limit_rate"],
+            ))
+
+        training_record_path = os.path.join(out_dir, "training_config.json")
+        training_record = {
+            "status": "preflight_passed",
+            "model_id": model_id,
+            "dataset_dir": dataset_dir,
+            "token_length_preflight": token_length_report,
+            "settings": {
+                "epochs": payload.get("epochs", 3),
+                "per_device_train_batch_size": payload.get("batch_size", 2),
+                "gradient_accumulation_steps": payload.get("grad_accum", 4),
+                "learning_rate": payload.get("learning_rate", 2e-4),
+                "max_seq_length": max_seq_len,
+                "precision": str(compute_dtype).replace("torch.", ""),
+                "quantization": quant_mode or "None",
+                "optimizer": optimizer_name,
+                "lora_r": payload.get("lora_r", 16),
+                "lora_alpha": payload.get("lora_alpha", 32),
+                "lora_dropout": payload.get("lora_dropout", 0.05),
+                "lr_scheduler_type": "cosine",
+                "warmup_ratio": 0.03,
+                "max_grad_norm": 0.3,
+                "eval_strategy": "steps" if has_val else "no",
+                "eval_steps": 250 if has_val else None,
+                "save_strategy": "steps",
+                "save_steps": 250,
+                "load_best_model_at_end": has_val,
+                "metric_for_best_model": "eval_loss" if has_val else None,
+            },
+        }
+        os.makedirs(out_dir, exist_ok=True)
+        _write_training_record(training_record_path, training_record)
+        risky_splits = {
+            split_name: stats["over_limit_count"]
+            for split_name, stats in token_length_report.items()
+            if stats["over_limit_count"]
+        }
+        if risky_splits:
+            emit_cb("ERROR", tr(
+                "Token 長度防截斷檢查未通過：{splits} 筆樣本超過 max_seq_length={limit}。"
+                "為避免 assistant 答案被截斷，訓練已停止；請提高 max_seq_length 後重試。"
+            ).format(
+                splits=sum(risky_splits.values()),
+                limit=max_seq_len,
+            ))
+            training_record["status"] = "blocked_token_truncation_risk"
+            training_record["truncation_risk_by_split"] = risky_splits
+            _write_training_record(training_record_path, training_record)
+            sys.exit(1)
+
         model_load_kwargs = {
             "quantization_config": bnb_config,
             "device_map": ({"": 0} if torch.cuda.device_count() == 1 else "auto") if has_gpu else "cpu",
@@ -159,17 +341,7 @@ def task_training_worker(payload, emit_cb, cancel_event):
         )
         model = get_peft_model(model, peft_config)
 
-        # 3. 載入資料集
-        emit_cb("LOG", tr("正在載入與映射資料集..."))
-        has_val = _has_nonempty_line(val_file)
-        data_files = {"train": train_file}
-        if has_val:
-            data_files["val"] = val_file
-        else:
-            emit_cb("LOG", tr("⚠️ 偵測到 val.jsonl 為空（可能僅有單部影片），本次訓練將略過驗證集評估。"))
-        dataset = load_dataset("json", data_files=data_files)
-        
-        # 4. 自訂即時通訊與中斷攔截 Callback
+        # 3. 自訂即時通訊與中斷攔截 Callback
         class QtProgressCallback(TrainerCallback):
             def on_log(self, args, state, control, logs=None, **kwargs):
                 if logs is None: return
@@ -200,12 +372,9 @@ def task_training_worker(payload, emit_cb, cancel_event):
                 if cancel_event.is_set():
                     control.should_training_stop = True
 
-        # 5. 動態訓練參數與套件版本相容適配
-        eval_val = "epoch" if "val" in dataset else "no"
+        # 4. 動態訓練參數與套件版本相容適配
         ta_params = inspect.signature(TrainingArguments).parameters
         sft_params = inspect.signature(SFTTrainer).parameters
-        max_seq_len = payload.get("max_seq_len", 1024)
-
         num_workers = int(payload.get("dataloader_workers", 0 if os.name == "nt" else 4))
         if os.name == "nt" and num_workers > 0:
             num_workers = 0
@@ -238,7 +407,6 @@ def task_training_worker(payload, emit_cb, cancel_event):
             "optim": optimizer_name,
             "dataloader_num_workers": num_workers,
             "logging_steps": 1,
-            "save_strategy": "epoch",
             "fp16": (compute_dtype == torch.float16),
             "bf16": (compute_dtype == torch.bfloat16),
             "max_grad_norm": 0.3,
@@ -246,10 +414,8 @@ def task_training_worker(payload, emit_cb, cancel_event):
             "report_to": "none",
             "gradient_checkpointing": use_grad_chk,
         }
-        if "eval_strategy" in ta_params:
-            args_kwargs["eval_strategy"] = eval_val
-        else:
-            args_kwargs["evaluation_strategy"] = eval_val
+        eval_strategy_key = "eval_strategy" if "eval_strategy" in ta_params else "evaluation_strategy"
+        args_kwargs.update(checkpoint_strategy_args("val" in dataset, eval_strategy_key))
 
         if "warmup_ratio" in ta_params:
             args_kwargs["warmup_ratio"] = 0.03
@@ -307,6 +473,10 @@ def task_training_worker(payload, emit_cb, cancel_event):
                         for eval_key in ("eval_strategy", "evaluation_strategy"):
                             if eval_key in args_kwargs:
                                 args_kwargs[eval_key] = "no"
+                        args_kwargs["load_best_model_at_end"] = False
+                        args_kwargs.pop("eval_steps", None)
+                        args_kwargs.pop("metric_for_best_model", None)
+                        args_kwargs.pop("greater_is_better", None)
 
                 if "prompt" in dataset["train"].column_names and "completion" in dataset["train"].column_names:
                     args_kwargs["completion_only_loss"] = True
@@ -317,6 +487,29 @@ def task_training_worker(payload, emit_cb, cancel_event):
             training_args = SFTConfig(**args_kwargs)
         else:
             training_args = TrainingArguments(**args_kwargs)
+
+        training_record["settings"]["training_arguments"] = {
+            key: str(value) if not isinstance(value, (str, int, float, bool, type(None), dict, list)) else value
+            for key, value in args_kwargs.items()
+        }
+        training_record["settings"].update({
+            "eval_strategy": args_kwargs.get("eval_strategy", args_kwargs.get("evaluation_strategy", "no")),
+            "eval_steps": args_kwargs.get("eval_steps"),
+            "save_strategy": args_kwargs.get("save_strategy"),
+            "save_steps": args_kwargs.get("save_steps"),
+            "load_best_model_at_end": args_kwargs.get("load_best_model_at_end", False),
+            "metric_for_best_model": args_kwargs.get("metric_for_best_model"),
+        })
+        training_record["settings"]["completion_only_loss"] = bool(
+            args_kwargs.get("completion_only_loss", False)
+        )
+        training_record["status"] = "running"
+        _write_training_record(training_record_path, training_record)
+        emit_cb("LOG", tr(
+            "⚙️ Checkpoint 策略：eval/save 每 250 steps；最佳模型依 eval_loss 選擇。"
+            if training_args.load_best_model_at_end
+            else "⚙️ Checkpoint 策略：每 250 steps 儲存；目前沒有有效驗證集，無法選最佳模型。"
+        ))
 
         trainer_kwargs = {
             "model": model,
@@ -405,6 +598,15 @@ def task_training_worker(payload, emit_cb, cancel_event):
         abort_if_cancelled()
         emit_cb("LOG", tr("🚀 模型準備就緒，開始進行微調訓練..."))
         trainer.train()
+        training_record["best_model_checkpoint"] = trainer.state.best_model_checkpoint
+        training_record["best_eval_loss"] = trainer.state.best_metric
+        if trainer.state.best_model_checkpoint:
+            emit_cb("LOG", tr(
+                "🏆 最佳 checkpoint：{path}；best eval_loss={loss}"
+            ).format(
+                path=trainer.state.best_model_checkpoint,
+                loss=trainer.state.best_metric,
+            ))
 
         # 6. 事務性共用保存輔助函式與退場
         def atomic_save_model(target_dir):
@@ -418,14 +620,27 @@ def task_training_worker(payload, emit_cb, cancel_event):
         if cancel_event.is_set():
             interrupted_path = os.path.join(out_dir, "interrupted_checkpoint")
             atomic_save_model(interrupted_path)
+            training_record["status"] = "interrupted"
+            training_record["saved_model"] = interrupted_path
+            _write_training_record(training_record_path, training_record)
             emit_cb("STOPPED", tr("訓練已由使用者安全中斷。進度權重已保存至：\n{path}").format(path=interrupted_path))
             sys.exit(0)
         else:
             final_path = os.path.join(out_dir, "final_model")
             atomic_save_model(final_path)
+            training_record["status"] = "completed"
+            training_record["saved_model"] = final_path
+            _write_training_record(training_record_path, training_record)
             emit_cb("DONE", tr("🎉 微調訓練順利完成！模型已匯出至：\n{path}").format(path=final_path))
 
     except Exception as e:
         import traceback
+        if training_record is not None and training_record_path:
+            training_record["status"] = "failed"
+            training_record["error"] = str(e)
+            try:
+                _write_training_record(training_record_path, training_record)
+            except OSError:
+                pass
         emit_cb("ERROR", tr("訓練過程中發生崩潰：{err}\n{tb}").format(err=str(e), tb=traceback.format_exc()))
         sys.exit(1)
