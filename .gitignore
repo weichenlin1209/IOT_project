@@ -12,3 +12,6 @@ crawler/data/
 .env
 .env.*
 !.env.example
+mods_model/
+model_evaluation_report.json
+model_evaluation_predictions.jsonl
