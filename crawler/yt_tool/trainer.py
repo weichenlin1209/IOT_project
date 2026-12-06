@@ -9,6 +9,7 @@ import json
 import math
 import shutil
 import sys
+from collections.abc import Mapping
 from . import core_utils
 from .i18n import tr
 
@@ -52,30 +53,135 @@ def checkpoint_strategy_args(has_validation, eval_strategy_key="eval_strategy"):
     settings = {
         eval_strategy_key: "steps" if has_validation else "no",
         "save_strategy": "steps",
-        "save_steps": 250,
+        "save_steps": 1000,
         "load_best_model_at_end": bool(has_validation),
     }
     if has_validation:
         settings.update({
-            "eval_steps": 250,
+            "eval_steps": 1000,
             "metric_for_best_model": "eval_loss",
             "greater_is_better": False,
         })
     return settings
 
 
+def validate_resume_checkpoint(checkpoint_path):
+    """Validate and describe a complete Trainer checkpoint for resuming."""
+    checkpoint_path = os.path.abspath(
+        os.path.expanduser(os.path.expandvars(str(checkpoint_path or "").strip()))
+    )
+    if not os.path.isdir(checkpoint_path):
+        raise ValueError(f"Checkpoint 資料夾不存在：{checkpoint_path}")
+
+    required_files = ("trainer_state.json", "optimizer.pt", "scheduler.pt")
+    missing_files = [
+        name for name in required_files
+        if not os.path.isfile(os.path.join(checkpoint_path, name))
+    ]
+    if missing_files:
+        raise ValueError(
+            "這不是可續訓的完整 checkpoint，缺少："
+            + ", ".join(missing_files)
+        )
+
+    has_rng_state = any(
+        name == "rng_state.pth"
+        or (name.startswith("rng_state_") and name.endswith(".pth"))
+        for name in os.listdir(checkpoint_path)
+    )
+    if not has_rng_state:
+        raise ValueError("Checkpoint 缺少 RNG 狀態檔，無法完整恢復訓練狀態。")
+
+    has_model_weights = any(
+        os.path.isfile(os.path.join(checkpoint_path, name))
+        for name in (
+            "adapter_model.safetensors",
+            "adapter_model.bin",
+            "model.safetensors",
+            "pytorch_model.bin",
+            "model.safetensors.index.json",
+            "pytorch_model.bin.index.json",
+        )
+    )
+    if not has_model_weights:
+        raise ValueError("Checkpoint 缺少模型或 LoRA 權重檔。")
+
+    try:
+        with open(os.path.join(checkpoint_path, "trainer_state.json"), "r", encoding="utf-8") as f:
+            trainer_state = json.load(f)
+        global_step = int(trainer_state["global_step"])
+    except (OSError, ValueError, KeyError, TypeError, json.JSONDecodeError) as exc:
+        raise ValueError(f"Checkpoint 的 trainer_state.json 無效：{exc}") from exc
+
+    if global_step < 0:
+        raise ValueError("Checkpoint 的 global_step 不可小於 0。")
+    return {"path": checkpoint_path, "global_step": global_step}
+
+
+def find_latest_resume_checkpoint(output_dir):
+    """Return the numerically latest valid checkpoint in an output directory."""
+    if not output_dir or not os.path.isdir(output_dir):
+        return None
+
+    candidates = []
+    try:
+        entries = os.scandir(output_dir)
+    except OSError:
+        return None
+    with entries:
+        for entry in entries:
+            if not entry.is_dir():
+                continue
+            prefix = "checkpoint-"
+            if not entry.name.startswith(prefix):
+                continue
+            suffix = entry.name[len(prefix):]
+            if suffix.isdigit():
+                candidates.append((int(suffix), entry.path))
+
+    for _, checkpoint_path in sorted(candidates, reverse=True):
+        try:
+            return validate_resume_checkpoint(checkpoint_path)
+        except ValueError:
+            continue
+    return None
+
+
+def chat_template_token_length(tokenizer, messages):
+    """Return the number of token IDs, not the number of BatchEncoding keys."""
+    tokenized = tokenizer.apply_chat_template(
+        messages,
+        tokenize=True,
+        add_generation_prompt=False,
+    )
+    if isinstance(tokenized, Mapping):
+        if "input_ids" not in tokenized:
+            raise ValueError("Tokenizer 的 chat template 輸出缺少 input_ids")
+        token_ids = tokenized["input_ids"]
+    else:
+        token_ids = tokenized
+
+    if hasattr(token_ids, "shape"):
+        return int(token_ids.shape[-1])
+    if token_ids and isinstance(token_ids[0], (list, tuple)):
+        if len(token_ids) != 1:
+            raise ValueError("單筆對話 tokenization 回傳了多筆 input_ids")
+        token_ids = token_ids[0]
+    return len(token_ids)
+
+
 def inspect_dataset_token_lengths(dataset, tokenizer, max_seq_len, emit_cb=None):
     """Inspect full conversational token lengths without modifying the dataset.
 
-    Any sample longer than ``max_seq_len`` is treated as a truncation risk. The
-    trainer aborts rather than allowing the right-truncated assistant target to
-    be silently omitted.
+    Samples longer than ``max_seq_len`` are reported with their 1-based split
+    indices so the caller can exclude them before SFTTrainer truncates them.
     """
     reports = {}
     for split_name in ("train", "val"):
         if split_name not in dataset:
             continue
         lengths = []
+        over_limit_indices = []
         split = dataset[split_name]
         for index, example in enumerate(split, 1):
             messages = example.get("messages")
@@ -83,24 +189,35 @@ def inspect_dataset_token_lengths(dataset, tokenizer, max_seq_len, emit_cb=None)
                 raise ValueError(f"{split_name} split 第 {index} 筆缺少 messages，無法檢查 token 長度")
             if messages[-1].get("role") != "assistant":
                 raise ValueError(f"{split_name} split 第 {index} 筆末尾不是 assistant 答案")
-            token_ids = tokenizer.apply_chat_template(
-                messages,
-                tokenize=True,
-                add_generation_prompt=False,
-            )
-            if isinstance(token_ids, dict):
-                token_ids = token_ids["input_ids"]
-            if hasattr(token_ids, "shape"):
-                token_length = int(token_ids.shape[-1])
-            else:
-                token_length = len(token_ids)
+            token_length = chat_template_token_length(tokenizer, messages)
             lengths.append(token_length)
+            if token_length > max_seq_len:
+                over_limit_indices.append(index)
             if emit_cb and index % 5000 == 0:
                 emit_cb("LOG", tr("🔎 Token 長度檢查：{split} {count} 筆... ").format(
                     split=split_name, count=index
                 ))
         reports[split_name] = token_length_distribution(lengths, max_seq_len)
+        reports[split_name]["over_limit_indices"] = over_limit_indices
     return reports
+
+
+def exclude_overlength_examples(dataset, token_length_report):
+    """Remove reported overlength rows from the in-memory Hugging Face dataset."""
+    excluded = {}
+    for split_name, stats in token_length_report.items():
+        indices = stats.pop("over_limit_indices", [])
+        if not indices:
+            continue
+        excluded[split_name] = {"count": len(indices), "indices": indices}
+        excluded_zero_based = {index - 1 for index in indices}
+        split = dataset[split_name]
+        keep_indices = [
+            index for index in range(len(split))
+            if index not in excluded_zero_based
+        ]
+        dataset[split_name] = split.select(keep_indices)
+    return excluded
 
 
 def _write_training_record(path, record):
@@ -142,6 +259,8 @@ def task_training_worker(payload, emit_cb, cancel_event):
     model_id = payload.get("model_id", "")
     out_dir = payload.get("output_dir", "")
     dataset_dir = payload.get("dataset_dir", "")
+    resume_checkpoint = str(payload.get("resume_from_checkpoint") or "").strip()
+    resume_info = None
     
     if not model_id or not out_dir or not dataset_dir:
         emit_cb("ERROR", tr("模型路徑或資料集路徑缺失！"))
@@ -212,6 +331,13 @@ def task_training_worker(payload, emit_cb, cancel_event):
             sys.exit(0)
 
     try:
+        if resume_checkpoint:
+            resume_info = validate_resume_checkpoint(resume_checkpoint)
+            resume_checkpoint = resume_info["path"]
+            emit_cb("LOG", tr(
+                "⏯️ 將從 checkpoint 第 {step} 步繼續：{path}"
+            ).format(step=resume_info["global_step"], path=resume_checkpoint))
+
         abort_if_cancelled()
         emit_cb("LOG", tr("正在載入 Tokenizer 與基礎模型權重：{model} ...").format(model=model_id))
         tokenizer = AutoTokenizer.from_pretrained(model_id, trust_remote_code=True)
@@ -227,7 +353,7 @@ def task_training_worker(payload, emit_cb, cancel_event):
             emit_cb("ERROR", tr("max_seq_length 必須大於 0。"))
             sys.exit(1)
 
-        emit_cb("LOG", tr("正在唯讀檢查訓練集與驗證集的 Token 長度分佈..."))
+        emit_cb("LOG", tr("正在檢查訓練集與驗證集的 Token 長度分佈，並排除超長樣本..."))
         has_val = _has_nonempty_line(val_file)
         data_files = {"train": train_file}
         if has_val:
@@ -238,6 +364,33 @@ def task_training_worker(payload, emit_cb, cancel_event):
         token_length_report = inspect_dataset_token_lengths(
             dataset, tokenizer, max_seq_len, emit_cb=emit_cb
         )
+        excluded_overlength_samples = exclude_overlength_examples(
+            dataset, token_length_report
+        )
+        for split_name, stats in token_length_report.items():
+            over_limit_indices = excluded_overlength_samples.get(split_name, {}).get(
+                "indices", []
+            )
+            if not over_limit_indices:
+                continue
+            emit_cb("LOG", tr(
+                "🧹 {split} 已排除 {count} 筆超過 max_seq_length={limit} 的樣本；"
+                "JSONL 行號：{indices}"
+            ).format(
+                split=split_name,
+                count=len(over_limit_indices),
+                limit=max_seq_len,
+                indices=", ".join(map(str, over_limit_indices)),
+            ))
+
+        if "train" not in dataset or len(dataset["train"]) == 0:
+            emit_cb("ERROR", tr("排除超長樣本後，訓練集沒有剩餘資料，無法開始訓練。"))
+            sys.exit(1)
+        if "val" in dataset and len(dataset["val"]) == 0:
+            del dataset["val"]
+            emit_cb("LOG", tr("⚠️ 排除超長樣本後驗證集為空，本次停用驗證與最佳 checkpoint 選擇。"))
+        has_val = "val" in dataset
+
         for split_name, stats in token_length_report.items():
             emit_cb("LOG", tr(
                 "📏 {split} Token 長度：N={count}, P99={p99}, Max={maximum}, "
@@ -253,11 +406,15 @@ def task_training_worker(payload, emit_cb, cancel_event):
             ))
 
         training_record_path = os.path.join(out_dir, "training_config.json")
+        checkpoint_settings = checkpoint_strategy_args(has_val)
         training_record = {
             "status": "preflight_passed",
             "model_id": model_id,
             "dataset_dir": dataset_dir,
+            "resume_from_checkpoint": resume_checkpoint or None,
+            "resume_global_step": resume_info["global_step"] if resume_info else 0,
             "token_length_preflight": token_length_report,
+            "excluded_overlength_samples": excluded_overlength_samples,
             "settings": {
                 "epochs": payload.get("epochs", 3),
                 "per_device_train_batch_size": payload.get("batch_size", 2),
@@ -273,33 +430,16 @@ def task_training_worker(payload, emit_cb, cancel_event):
                 "lr_scheduler_type": "cosine",
                 "warmup_ratio": 0.03,
                 "max_grad_norm": 0.3,
-                "eval_strategy": "steps" if has_val else "no",
-                "eval_steps": 250 if has_val else None,
-                "save_strategy": "steps",
-                "save_steps": 250,
+                "eval_strategy": checkpoint_settings.get("eval_strategy", "no"),
+                "eval_steps": checkpoint_settings.get("eval_steps"),
+                "save_strategy": checkpoint_settings["save_strategy"],
+                "save_steps": checkpoint_settings["save_steps"],
                 "load_best_model_at_end": has_val,
                 "metric_for_best_model": "eval_loss" if has_val else None,
             },
         }
         os.makedirs(out_dir, exist_ok=True)
         _write_training_record(training_record_path, training_record)
-        risky_splits = {
-            split_name: stats["over_limit_count"]
-            for split_name, stats in token_length_report.items()
-            if stats["over_limit_count"]
-        }
-        if risky_splits:
-            emit_cb("ERROR", tr(
-                "Token 長度防截斷檢查未通過：{splits} 筆樣本超過 max_seq_length={limit}。"
-                "為避免 assistant 答案被截斷，訓練已停止；請提高 max_seq_length 後重試。"
-            ).format(
-                splits=sum(risky_splits.values()),
-                limit=max_seq_len,
-            ))
-            training_record["status"] = "blocked_token_truncation_risk"
-            training_record["truncation_risk_by_split"] = risky_splits
-            _write_training_record(training_record_path, training_record)
-            sys.exit(1)
 
         model_load_kwargs = {
             "quantization_config": bnb_config,
@@ -506,9 +646,9 @@ def task_training_worker(payload, emit_cb, cancel_event):
         training_record["status"] = "running"
         _write_training_record(training_record_path, training_record)
         emit_cb("LOG", tr(
-            "⚙️ Checkpoint 策略：eval/save 每 250 steps；最佳模型依 eval_loss 選擇。"
+            "⚙️ Checkpoint 策略：eval/save 每 1000 steps；最佳模型依 eval_loss 選擇。"
             if training_args.load_best_model_at_end
-            else "⚙️ Checkpoint 策略：每 250 steps 儲存；目前沒有有效驗證集，無法選最佳模型。"
+            else "⚙️ Checkpoint 策略：每 1000 steps 儲存；目前沒有有效驗證集，無法選最佳模型。"
         ))
 
         trainer_kwargs = {
@@ -597,7 +737,7 @@ def task_training_worker(payload, emit_cb, cancel_event):
 
         abort_if_cancelled()
         emit_cb("LOG", tr("🚀 模型準備就緒，開始進行微調訓練..."))
-        trainer.train()
+        trainer.train(resume_from_checkpoint=resume_checkpoint or None)
         training_record["best_model_checkpoint"] = trainer.state.best_model_checkpoint
         training_record["best_eval_loss"] = trainer.state.best_metric
         if trainer.state.best_model_checkpoint:

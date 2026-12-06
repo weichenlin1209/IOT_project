@@ -24,6 +24,7 @@ from PySide6.QtCore import Qt, QTimer
 from ..common import BaseTab
 from ... import core_utils
 from ...i18n import tr
+from ...trainer import find_latest_resume_checkpoint, validate_resume_checkpoint
 
 
 class TabTraining(BaseTab):
@@ -95,6 +96,21 @@ class TabTraining(BaseTab):
         self.edit_out_dir.textChanged.connect(self._schedule_settings_save)
         self.edit_custom_path.editingFinished.connect(self._schedule_settings_save)
         self.edit_out_dir.editingFinished.connect(self._schedule_settings_save)
+
+        self.chk_resume = self.bind_check("t4_resume_enabled", "從完整 checkpoint 繼續訓練")
+        self.chk_resume.setToolTip(tr("勾選後會恢復模型、optimizer、scheduler 與訓練步數；未勾選則從頭訓練。"))
+        form_paths.addRow(self.chk_resume)
+        self.edit_resume_checkpoint = self.make_path_row(
+            form_paths,
+            "續訓 Checkpoint 資料夾",
+            "t4_resume_checkpoint",
+            placeholder="選擇包含 trainer_state.json、optimizer.pt 與 scheduler.pt 的 checkpoint-* 資料夾",
+        )
+        self.edit_resume_checkpoint.setToolTip(tr("選擇完整的 checkpoint-* 資料夾；不支援只有 adapter 權重的資料夾。"))
+        self.edit_resume_checkpoint.textChanged.connect(self._schedule_settings_save)
+        self.edit_resume_checkpoint.editingFinished.connect(self._schedule_settings_save)
+        self.edit_out_dir.textChanged.connect(self._suggest_latest_resume_checkpoint)
+        self._suggest_latest_resume_checkpoint()
         self.layout.addWidget(grp_paths)
 
         # ==========================================
@@ -256,6 +272,7 @@ class TabTraining(BaseTab):
         # 儲存需互斥鎖定的控制項清單
         self.lockable_widgets = [
             self.btn_train, self.btn_export, self.cb_model_id, self.edit_custom_path, self.edit_out_dir,
+            self.chk_resume, self.edit_resume_checkpoint,
             self.cb_quant, self.cb_prec, self.cb_optim, self.sp_workers, self.chk_grad_chk,
             self.edit_lr, self.sp_epochs, self.sp_batch, self.sp_accum, self.sp_seqlen, self.sp_lora_r, self.sp_lora_a, self.sp_lora_dropout
         ]
@@ -271,6 +288,14 @@ class TabTraining(BaseTab):
         """Persist the current form before dispatching a training worker."""
         self._settings_save_timer.stop()
         self.config.save()
+
+    def _suggest_latest_resume_checkpoint(self, *_args):
+        """Prefill the newest valid checkpoint without enabling resume implicitly."""
+        if self.edit_resume_checkpoint.text().strip():
+            return
+        latest = find_latest_resume_checkpoint(self.edit_out_dir.text().strip())
+        if latest:
+            self.edit_resume_checkpoint.setText(latest["path"])
 
     def stop_training(self):
         self.log_area.appendPlainText(tr("使用者請求中斷，正在向背景發送煞車訊號並準備保存權重..."))
@@ -329,6 +354,13 @@ class TabTraining(BaseTab):
         if not os.path.exists(os.path.join(dataset_session_dir, "train.jsonl")) or not os.path.exists(os.path.join(dataset_session_dir, "val.jsonl")):
             return QMessageBox.warning(self, tr("警告"), tr("找不到編譯好的訓練集或驗證集 (train.jsonl / val.jsonl)！\n請先至分頁 3 執行「編譯訓練集」步驟。"))
 
+        resume_checkpoint = None
+        if self.chk_resume.isChecked():
+            try:
+                resume_checkpoint = validate_resume_checkpoint(self.edit_resume_checkpoint.text())["path"]
+            except ValueError as exc:
+                return QMessageBox.warning(self, tr("續訓 checkpoint 無效"), str(exc))
+
         try:
             lr_val = float(self.edit_lr.text().strip())
             if not math.isfinite(lr_val) or lr_val <= 0:
@@ -353,6 +385,7 @@ class TabTraining(BaseTab):
             "lora_r": self.sp_lora_r.value(),
             "lora_alpha": self.sp_lora_a.value(),
             "lora_dropout": self.sp_lora_dropout.value(),
+            "resume_from_checkpoint": resume_checkpoint,
             "ui_language": self.config.get("ui_language", "zh-tw")
         }
 

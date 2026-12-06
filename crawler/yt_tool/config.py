@@ -104,6 +104,8 @@ class ConfigManager:
             "t4_model_id": "meta-llama/Llama-3.2-3B-Instruct",
             "t4_custom_model_path": "",
             "t4_output_dir": "",
+            "t4_resume_enabled": False,
+            "t4_resume_checkpoint": "",
             "t4_quantization": "4-bit (QLoRA - 最省 VRAM)",
             "t4_precision": "bfloat16",
             "t4_optimizer": "paged_adamw_8bit",
