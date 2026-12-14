@@ -7,6 +7,9 @@ import os
 import random
 import re
 import shutil
+import sys
+import threading
+import time
 import urllib.parse
 
 from .i18n import tr
@@ -443,3 +446,179 @@ def resolve_pad_token(tokenizer):
 
     tokenizer.pad_token = eos_tok
     return eos_tok
+
+
+_SEQ_DIR_RE = re.compile(r"_seq(\d+)$")
+
+
+def prepare_timestamped_dir(base_dir, tag, label="", max_label_len=32, default_fallback="run"):
+    """在 base_dir 下建立不重複的時間戳子資料夾，回傳 (run_id, dir_path)。"""
+    clean_base = clean_path(base_dir)
+    os.makedirs(clean_base, exist_ok=True)
+    ts = time.strftime("%Y%m%d_%H%M%S")
+    base_id = f"{ts}_{tag}"
+    if str(label or "").strip():
+        safe_label = sanitize_filename(label, max_len=max_label_len, default_fallback=default_fallback)
+        base_id = f"{base_id}_{safe_label}"
+
+    seq = 1
+    seq_prefix = f"{base_id}_seq"
+    for entry in os.listdir(clean_base):
+        if entry == base_id:
+            seq = max(seq, 2)
+        elif entry.startswith(seq_prefix):
+            suffix = entry[len(seq_prefix):]
+            if suffix.isdigit():
+                seq = max(seq, int(suffix) + 1)
+
+    while True:
+        run_id = base_id if seq == 1 else f"{base_id}_seq{seq}"
+        run_dir = os.path.join(clean_base, run_id)
+        try:
+            os.makedirs(run_dir, exist_ok=False)
+            return run_id, run_dir
+        except FileExistsError:
+            seq += 1
+
+
+def list_timestamped_dirs(base_dir, dir_pattern, seq_pattern=_SEQ_DIR_RE):
+    """列舉符合 dir_pattern 的時間戳子資料夾並依新到舊降冪排序，回傳 [(entry, full_path), ...]。"""
+    clean_base = clean_path(base_dir)
+    if not clean_base or not os.path.isdir(clean_base):
+        return []
+
+    candidates = []
+    for entry in os.listdir(clean_base):
+        match = dir_pattern.match(entry)
+        if not match:
+            continue
+        full_path = os.path.join(clean_base, entry)
+        if not os.path.isdir(full_path):
+            continue
+        seq_match = seq_pattern.search(entry) if seq_pattern is not None else None
+        seq_num = int(seq_match.group(1)) if seq_match else 1
+        try:
+            mtime_ns = os.stat(full_path).st_mtime_ns
+        except OSError:
+            mtime_ns = 0
+        candidates.append((match.group(1), seq_num, mtime_ns, entry, full_path))
+
+    candidates.sort(key=lambda item: (item[0], item[1], item[2], item[3]), reverse=True)
+    return [(entry, full_path) for dummy_ts, dummy_seq, dummy_mtime, entry, full_path in candidates]
+
+
+def prune_timestamped_dirs(base_dir, dir_pattern, seq_pattern=_SEQ_DIR_RE, keep_latest=10):
+    """僅針對符合 dir_pattern 的時間戳子資料夾保留最新 keep_latest 筆，不動其他檔案或目錄。"""
+    ordered = list_timestamped_dirs(base_dir, dir_pattern, seq_pattern=seq_pattern)
+    removed = []
+    for dummy_name, old_dir in ordered[max(0, int(keep_latest)):]:
+        shutil.rmtree(old_dir, ignore_errors=True)
+        removed.append(old_dir)
+    return removed
+
+
+def start_stdin_stop_listener(cancel_event, log_cb=None):
+    """非阻塞監聽背景子程序 stdin：支援 STOP 指令與父程序斷管偵測，避免 Windows QProcess 管線阻塞原生模組載入。"""
+    if sys.stdin is None:
+        return None
+
+    def _handle_line(line_text):
+        cmd_data = parse_ndjson_line(line_text)
+        if isinstance(cmd_data, dict) and cmd_data.get("cmd") == "STOP":
+            cancel_event.set()
+            if log_cb is not None:
+                log_cb(tr("收到中止指令，準備安全退出..."))
+
+    def _pump_bytes_lines(fd, read_once_fn):
+        buf = bytearray()
+        while True:
+            chunk = read_once_fn(fd)
+            if chunk is None:
+                time.sleep(0.05)
+                continue
+            if chunk == b"":
+                if buf:
+                    _handle_line(buf.decode("utf-8", errors="replace"))
+                cancel_event.set()
+                os._exit(0)
+            buf.extend(chunk)
+            while b"\n" in buf:
+                raw_line, dummy_sep, rest = buf.partition(b"\n")
+                buf = bytearray(rest)
+                _handle_line(raw_line.decode("utf-8", errors="replace"))
+
+    def _listen():
+        try:
+            stdin_fd = sys.stdin.fileno()
+        except Exception:
+            stdin_fd = None
+
+        try:
+            if stdin_fd is not None and os.name == "nt":
+                import ctypes
+                import msvcrt
+                from ctypes import wintypes
+
+                kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+                kernel32.GetFileType.argtypes = [wintypes.HANDLE]
+                kernel32.GetFileType.restype = wintypes.DWORD
+                kernel32.PeekNamedPipe.argtypes = [
+                    wintypes.HANDLE,
+                    wintypes.LPVOID,
+                    wintypes.DWORD,
+                    ctypes.POINTER(wintypes.DWORD),
+                    ctypes.POINTER(wintypes.DWORD),
+                    ctypes.POINTER(wintypes.DWORD),
+                ]
+                kernel32.PeekNamedPipe.restype = wintypes.BOOL
+
+                try:
+                    raw_handle = msvcrt.get_osfhandle(stdin_fd)
+                except (ValueError, OSError):
+                    return
+
+                h_stdin = wintypes.HANDLE(raw_handle)
+                file_type = kernel32.GetFileType(h_stdin)
+                if file_type == 0:  # FILE_TYPE_UNKNOWN
+                    return
+                if file_type == 3:  # FILE_TYPE_PIPE (Qt QProcess 匿名管線)
+                    avail = wintypes.DWORD(0)
+
+                    def _read_nt_pipe(fd):
+                        ok = kernel32.PeekNamedPipe(h_stdin, None, 0, None, ctypes.byref(avail), None)
+                        if not ok:
+                            return b""
+                        if avail.value <= 0:
+                            return None
+                        return os.read(fd, min(avail.value, 65536))
+
+                    _pump_bytes_lines(stdin_fd, _read_nt_pipe)
+                    return
+
+            elif stdin_fd is not None and os.name != "nt":
+                import select
+
+                def _read_posix_fd(fd):
+                    readable, dummy_w, dummy_e = select.select([fd], [], [], 0.05)
+                    if not readable:
+                        return None
+                    return os.read(fd, 4096)
+
+                _pump_bytes_lines(stdin_fd, _read_posix_fd)
+                return
+
+            while True:
+                line = sys.stdin.readline()
+                if line == "":
+                    cancel_event.set()
+                    os._exit(0)
+                _handle_line(line)
+        except (ValueError, OSError):
+            cancel_event.set()
+            os._exit(0)
+        except Exception:
+            pass
+
+    listener_thread = threading.Thread(target=_listen, daemon=True)
+    listener_thread.start()
+    return listener_thread

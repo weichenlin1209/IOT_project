@@ -25,7 +25,7 @@ class CoreUtilsTests(unittest.TestCase):
 
     def test_path_helpers_preserve_existing_behavior(self):
         self.assertEqual(core_utils.clean_path(' "folder/../data" '), "data")
-        self.assertEqual(core_utils.resolve_path("/workspace", "data"), "/workspace/data")
+        self.assertEqual(core_utils.resolve_path("/workspace", "data"), os.path.join("/workspace", "data"))
         self.assertTrue(core_utils.is_subpath("/workspace/data", "/workspace"))
         self.assertFalse(core_utils.is_subpath("/workspace-other", "/workspace"))
 
@@ -237,6 +237,82 @@ class CoreUtilsTests(unittest.TestCase):
                 ("meta-llama/Llama-3.2-3B-Instruct", False),
             )
             self.assertEqual(inferencer._resolve_model_directory(os.path.join(temp_dir, "missing")), ("", False))
+
+
+    def test_list_timestamped_dirs_orders_seq10_before_seq2(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            pattern = core_utils.re.compile(r"^(\d{8}_\d{6})_eval(?:_.*)?$")
+            created = []
+            for dummy_idx in range(12):
+                run_id, dummy_dir = core_utils.prepare_timestamped_dir(temp_dir, "eval", label="demo")
+                created.append(run_id)
+            ordered_names = [name for name, dummy_path in core_utils.list_timestamped_dirs(temp_dir, pattern)]
+            self.assertEqual(ordered_names, list(reversed(created)))
+
+    def test_stdin_stop_listener_does_not_block_empty_pipe_and_handles_stop(self):
+        import subprocess
+        import sys
+        import textwrap
+
+        script = textwrap.dedent(
+            """
+            import json, threading
+            from yt_tool import core_utils
+
+            cancel_event = threading.Event()
+            core_utils.start_stdin_stop_listener(cancel_event)
+            print("READY", flush=True)
+            ok = cancel_event.wait(timeout=3.0)
+            print(json.dumps({"stopped": ok}), flush=True)
+            """
+        )
+        crawler_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        proc = subprocess.Popen(
+            [sys.executable, "-u", "-c", script],
+            cwd=crawler_dir,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        try:
+            self.assertEqual(proc.stdout.readline().strip(), "READY")
+            proc.stdin.write('{"cmd": "STOP"}\n')
+            proc.stdin.flush()
+            self.assertEqual(proc.stdout.readline().strip(), '{"stopped": true}')
+            proc.wait(timeout=3.0)
+            self.assertEqual(proc.returncode, 0)
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+
+        eof_script = textwrap.dedent(
+            """
+            import threading, time
+            from yt_tool import core_utils
+
+            cancel_event = threading.Event()
+            core_utils.start_stdin_stop_listener(cancel_event)
+            print("READY", flush=True)
+            time.sleep(5.0)
+            """
+        )
+        proc_eof = subprocess.Popen(
+            [sys.executable, "-u", "-c", eof_script],
+            cwd=crawler_dir,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        try:
+            self.assertEqual(proc_eof.stdout.readline().strip(), "READY")
+            proc_eof.stdin.close()
+            proc_eof.wait(timeout=3.0)
+            self.assertEqual(proc_eof.returncode, 0)
+        finally:
+            if proc_eof.poll() is None:
+                proc_eof.kill()
 
 
 if __name__ == "__main__":

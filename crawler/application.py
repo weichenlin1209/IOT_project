@@ -14,13 +14,7 @@ import subprocess
 import textwrap
 import shutil
 import multiprocessing
-from pathlib import Path
 from traceback import format_exc
-from dotenv import load_dotenv
-
-# 載入專案根目錄的本機環境設定；背景工作程序會繼承 HF_TOKEN。
-load_dotenv(Path(__file__).resolve().parents[1] / ".env")
-
 from .yt_tool import core_utils
 from .yt_tool.config_defaults import DEFAULT_TABS
 from .yt_tool.i18n import UI_LANG_DICT, _init_worker, tr
@@ -31,7 +25,6 @@ from .yt_tool.storage import ChannelHistoryManager, HistoryManager, QueueStateMa
 # 第零區：精確 CLI 參數路由器 (環境防護與多角色派發)
 # =========================================================================
 import threading
-import queue
 
 # =========================================================================
 # 第一區：設定總管與跨分頁通訊網 (ConfigManager & DEFAULT_TABS)
@@ -251,7 +244,9 @@ class YTEngine:
                     # 🛡️ 模組三：智慧解構分流 (單一影片 process=True，清單 process=False)
                     is_single_video = ("/watch?v=" in url or "youtu.be/" in url)
                     info = ydl.extract_info(url, download=False, process=is_single_video)
-                    if not info: continue
+                    if not info:
+                        failed_urls_count += 1
+                        continue
                     
                     raw_entries = info.get('entries')
                     iterator = [info] if raw_entries is None else raw_entries
@@ -744,9 +739,10 @@ class YTEngine:
                 vid = video_data.get("video_id")
                 if not vid: continue
 
-                # 🛡️ 狀態核對：若已切塊則安全略過，節省算力
+                # 🛡️ 狀態核對：若已切塊或已判定為空切塊則安全略過，節省算力
                 chunk_file = os.path.join(chunks_dir, f"{vid}.jsonl")
-                if vid in state_data and state_data[vid].get("status") in ("STAGED", "TRAINED") and os.path.exists(chunk_file):
+                vid_status = state_data.get(vid, {}).get("status")
+                if vid_status == "EMPTY" or (vid_status in ("STAGED", "TRAINED") and os.path.exists(chunk_file)):
                     continue
 
                 emit_cb("PROGRESS", {"step": idx + 1, "total": total_files, "msg": tr("正在切塊: {title}").format(title=video_data.get('title', '')[:20])})
@@ -1025,32 +1021,11 @@ def handle_cli_dispatch():
 
                 safe_emit("LOG", f"Worker initialized with task: {task_type}, Payload status: {'Loaded' if payload_data else 'Empty'}")
 
-                input_queue = queue.Queue()
                 cancel_event = threading.Event() # 🛡️ 宣告安全煞車權杖
-
-                def listen_stdin():
-                    if sys.stdin is None: return
-                    try:
-                        while True:
-                            line = sys.stdin.readline()
-                            if line == "":  # 🛡️ 管線斷裂 (EOF)：代表父處理程序已消亡
-                                cancel_event.set()
-                                return
-                                
-                            input_queue.put(line)
-                            try:
-                                cmd_data = json.loads(line.strip())
-                                if cmd_data.get("cmd") == "STOP":
-                                    cancel_event.set()
-                                    safe_emit("LOG", tr("收到中止指令，準備安全退出..."))
-                            except Exception: pass
-                    except (ValueError, OSError): # 🛡️ 捕捉 I/O 關閉例外 (連線消亡)
-                        cancel_event.set()
-                        return
-                    except Exception: pass
-
-                listener_thread = threading.Thread(target=listen_stdin, daemon=True)
-                listener_thread.start()
+                core_utils.start_stdin_stop_listener(
+                    cancel_event,
+                    log_cb=lambda msg: safe_emit("LOG", msg),
+                )
 
                  # 🛡️ 任務派發路由器
                 if task_type == "TEST_TASK":
@@ -1324,8 +1299,8 @@ class TabQueue(BaseTab):
         # 🛡️ 綁定跨分頁狀態同步接收器
         self.config.signals.sync_queue_item_status.connect(self.update_single_item_status)
         
-        # 🛡️ 初始渲染：開啟軟體時立即顯示已存檔的清單
-        self.search_widget.update_pagination_ui(self.queue_data, 200)
+        # 🛡️ 初始渲染：套用預設過濾條件並同步更新分頁快取
+        self.search_widget.trigger_search()
 
     def _format_queue_item_text(self, item):
         status_map = {
@@ -1453,7 +1428,7 @@ class TabQueue(BaseTab):
 
     def send_filtered_to_crawler(self):
         if not self.queue_data: return QMessageBox.warning(self, tr("警告"), tr("目前佇列為空，無資料可傳送！"))
-        source_list = self.search_widget.all_matches if self.search_widget.is_filtering_active() else self.queue_data
+        source_list = self.search_widget.all_matches
         pending_data = [dict(item) for item in source_list if item.get('status') not in ("DONE", "SKIPPED", "FAILED_FINAL")]
         self._estimate_and_send(pending_data)
 

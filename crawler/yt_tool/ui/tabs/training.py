@@ -19,12 +19,11 @@ from PySide6.QtWidgets import (
     QVBoxLayout,
     QWidget,
 )
-from PySide6.QtCore import Qt, QTimer
+from PySide6.QtCore import Qt
 
 from ..common import BaseTab
 from ... import core_utils
 from ...i18n import tr
-from ...trainer import find_latest_resume_checkpoint, validate_resume_checkpoint
 
 
 class TabTraining(BaseTab):
@@ -32,10 +31,6 @@ class TabTraining(BaseTab):
         super().__init__(main_app)
         self.make_title(tr("4. SLM 模型微調工坊"))
         self._is_user_aborted = False
-        self._settings_save_timer = QTimer(self)
-        self._settings_save_timer.setSingleShot(True)
-        self._settings_save_timer.setInterval(350)
-        self._settings_save_timer.timeout.connect(self.config.save)
         
         # ==========================================
         # 區塊一：模型來源與輸出路徑設定
@@ -72,7 +67,6 @@ class TabTraining(BaseTab):
         form_custom = QFormLayout(self.wdg_custom_path)
         form_custom.setContentsMargins(0, 0, 0, 0)
         self.edit_custom_path = self.make_path_row(form_custom, "本機模型路徑", "t4_custom_model_path", False, "All")
-        self.edit_custom_path.textChanged.connect(self._schedule_settings_save)
         form_paths.addRow(self.wdg_custom_path)
 
         def is_custom_selected():
@@ -89,28 +83,9 @@ class TabTraining(BaseTab):
             self.wdg_custom_path.setVisible(is_custom)
             self.config.set("t4_model_id", "__CUSTOM__" if is_custom else self.cb_model_id.currentText().strip())
         self.cb_model_id.currentTextChanged.connect(toggle_custom_path)
-        self.cb_model_id.currentTextChanged.connect(self._schedule_settings_save)
         toggle_custom_path()
 
         self.edit_out_dir = self.make_path_row(form_paths, "微調權重儲存目錄", "t4_output_dir", sync_type="models")
-        self.edit_out_dir.textChanged.connect(self._schedule_settings_save)
-        self.edit_custom_path.editingFinished.connect(self._schedule_settings_save)
-        self.edit_out_dir.editingFinished.connect(self._schedule_settings_save)
-
-        self.chk_resume = self.bind_check("t4_resume_enabled", "從完整 checkpoint 繼續訓練")
-        self.chk_resume.setToolTip(tr("勾選後會恢復模型、optimizer、scheduler 與訓練步數；未勾選則從頭訓練。"))
-        form_paths.addRow(self.chk_resume)
-        self.edit_resume_checkpoint = self.make_path_row(
-            form_paths,
-            "續訓 Checkpoint 資料夾",
-            "t4_resume_checkpoint",
-            placeholder="選擇包含 trainer_state.json、optimizer.pt 與 scheduler.pt 的 checkpoint-* 資料夾",
-        )
-        self.edit_resume_checkpoint.setToolTip(tr("選擇完整的 checkpoint-* 資料夾；不支援只有 adapter 權重的資料夾。"))
-        self.edit_resume_checkpoint.textChanged.connect(self._schedule_settings_save)
-        self.edit_resume_checkpoint.editingFinished.connect(self._schedule_settings_save)
-        self.edit_out_dir.textChanged.connect(self._suggest_latest_resume_checkpoint)
-        self._suggest_latest_resume_checkpoint()
         self.layout.addWidget(grp_paths)
 
         # ==========================================
@@ -120,32 +95,19 @@ class TabTraining(BaseTab):
         grid_hw = QGridLayout(grp_hw)
         
         self.cb_quant, self.cb_prec = self.create_quant_precision_combos("t4_quantization", "t4_precision")
-        self.cb_quant.currentIndexChanged.connect(self._schedule_settings_save)
-        self.cb_prec.currentIndexChanged.connect(self._schedule_settings_save)
         
         self.cb_optim = QComboBox()
         self.cb_optim.addItems(["paged_adamw_8bit", "adamw_torch"])
         self.cb_optim.setCurrentText(self.config.get("t4_optimizer", "paged_adamw_8bit"))
         self.cb_optim.currentTextChanged.connect(lambda t: self.config.set("t4_optimizer", t))
-        self.cb_optim.currentTextChanged.connect(self._schedule_settings_save)
         self.block_wheelEvent(self.cb_optim)
 
         self.sp_workers = QSpinBox(); self.sp_workers.setRange(0, 16)
-        rocm_device_node = os.name != "nt" and os.path.exists("/dev/kfd")
-        default_workers = 0 if os.name == "nt" or rocm_device_node else 4
-        if rocm_device_node:
-            # Forked DataLoader workers can keep ROCm contexts/VRAM alive after shutdown.
-            self.config.set("t4_dataloader_workers", 0)
-        self.sp_workers.setValue(0 if rocm_device_node else self.get_safe_int("t4_dataloader_workers", default_workers))
-        if rocm_device_node:
-            self.sp_workers.setEnabled(False)
-            self.sp_workers.setToolTip(tr("ROCm 模式使用 0 個資料載入子程序，避免訓練結束後殘留 GPU 程序。"))
+        self.sp_workers.setValue(self.config.get("t4_dataloader_workers", 0 if os.name == "nt" else 4))
         self.sp_workers.valueChanged.connect(lambda v: self.config.set("t4_dataloader_workers", v))
-        self.sp_workers.valueChanged.connect(self._schedule_settings_save)
         self.block_wheelEvent(self.sp_workers)
 
         self.chk_grad_chk = self.bind_check("t4_gradient_checkpointing", tr("啟用梯度檢查點 (大幅降低 VRAM 佔用，略增運算時間)"))
-        self.chk_grad_chk.toggled.connect(self._schedule_settings_save)
 
         grid_hw.addWidget(QLabel(tr("量化模式:")), 0, 0); grid_hw.addWidget(self.cb_quant, 0, 1)
         grid_hw.addWidget(QLabel(tr("運算精度:")), 0, 2); grid_hw.addWidget(self.cb_prec, 0, 3)
@@ -162,42 +124,30 @@ class TabTraining(BaseTab):
 
         self.edit_lr = QLineEdit(self.config.get("t4_learning_rate", "2e-4"))
         self.edit_lr.textChanged.connect(lambda t: self.config.set("t4_learning_rate", t))
-        self.edit_lr.textChanged.connect(self._schedule_settings_save)
-        self.edit_lr.editingFinished.connect(self._schedule_settings_save)
         
-        self.sp_epochs = QSpinBox(); self.sp_epochs.setRange(1, 2_147_483_647)
-        self.sp_epochs.setKeyboardTracking(False)
-        self.sp_epochs.setValue(max(1, self.get_safe_int("t4_epochs", 3)))
+        self.sp_epochs = QSpinBox(); self.sp_epochs.setRange(1, 20); self.sp_epochs.setValue(self.config.get("t4_epochs", 3))
         self.sp_epochs.valueChanged.connect(lambda v: self.config.set("t4_epochs", v))
-        self.sp_epochs.valueChanged.connect(self._schedule_settings_save)
         self.block_wheelEvent(self.sp_epochs)
         
-        self.sp_batch = QSpinBox(); self.sp_batch.setRange(1, 2_147_483_647)
-        self.sp_batch.setKeyboardTracking(False)
-        self.sp_batch.setValue(max(1, self.get_safe_int("t4_batch_size", 2)))
+        self.sp_batch = QSpinBox(); self.sp_batch.setRange(1, 32); self.sp_batch.setValue(self.config.get("t4_batch_size", 2))
         self.sp_batch.valueChanged.connect(lambda v: self.config.set("t4_batch_size", v))
-        self.sp_batch.valueChanged.connect(self._schedule_settings_save)
         self.block_wheelEvent(self.sp_batch)
         
         self.sp_accum = QSpinBox(); self.sp_accum.setRange(1, 64); self.sp_accum.setValue(self.config.get("t4_grad_accum", 4))
         self.sp_accum.valueChanged.connect(lambda v: self.config.set("t4_grad_accum", v))
-        self.sp_accum.valueChanged.connect(self._schedule_settings_save)
         self.block_wheelEvent(self.sp_accum)
         
         self.sp_seqlen = QSpinBox(); self.sp_seqlen.setRange(256, 4096); self.sp_seqlen.setSingleStep(128)
         self.sp_seqlen.setValue(self.config.get("t4_max_seq_len", 1024))
         self.sp_seqlen.valueChanged.connect(lambda v: self.config.set("t4_max_seq_len", v))
-        self.sp_seqlen.valueChanged.connect(self._schedule_settings_save)
         self.block_wheelEvent(self.sp_seqlen)
 
         self.sp_lora_r = QSpinBox(); self.sp_lora_r.setRange(4, 128); self.sp_lora_r.setValue(self.config.get("t4_lora_r", 16))
         self.sp_lora_r.valueChanged.connect(lambda v: self.config.set("t4_lora_r", v))
-        self.sp_lora_r.valueChanged.connect(self._schedule_settings_save)
         self.block_wheelEvent(self.sp_lora_r)
         
         self.sp_lora_a = QSpinBox(); self.sp_lora_a.setRange(8, 256); self.sp_lora_a.setValue(self.config.get("t4_lora_alpha", 32))
         self.sp_lora_a.valueChanged.connect(lambda v: self.config.set("t4_lora_alpha", v))
-        self.sp_lora_a.valueChanged.connect(self._schedule_settings_save)
         self.block_wheelEvent(self.sp_lora_a)
 
         self.sp_lora_dropout = QDoubleSpinBox()
@@ -206,7 +156,6 @@ class TabTraining(BaseTab):
         self.sp_lora_dropout.setDecimals(2)
         self.sp_lora_dropout.setValue(float(self.config.get("t4_lora_dropout", 0.05)))
         self.sp_lora_dropout.valueChanged.connect(lambda v: self.config.set("t4_lora_dropout", v))
-        self.sp_lora_dropout.valueChanged.connect(self._schedule_settings_save)
         self.block_wheelEvent(self.sp_lora_dropout)
 
         grid_hp.addWidget(QLabel(tr("學習率 (LR):")), 0, 0); grid_hp.addWidget(self.edit_lr, 0, 1)
@@ -272,30 +221,9 @@ class TabTraining(BaseTab):
         # 儲存需互斥鎖定的控制項清單
         self.lockable_widgets = [
             self.btn_train, self.btn_export, self.cb_model_id, self.edit_custom_path, self.edit_out_dir,
-            self.chk_resume, self.edit_resume_checkpoint,
             self.cb_quant, self.cb_prec, self.cb_optim, self.sp_workers, self.chk_grad_chk,
             self.edit_lr, self.sp_epochs, self.sp_batch, self.sp_accum, self.sp_seqlen, self.sp_lora_r, self.sp_lora_a, self.sp_lora_dropout
         ]
-        if rocm_device_node:
-            self.lockable_widgets.remove(self.sp_workers)
-            self._schedule_settings_save()
-
-    def _schedule_settings_save(self, *_args):
-        """Debounce config writes while a training setting is being edited."""
-        self._settings_save_timer.start()
-
-    def _save_training_settings_now(self):
-        """Persist the current form before dispatching a training worker."""
-        self._settings_save_timer.stop()
-        self.config.save()
-
-    def _suggest_latest_resume_checkpoint(self, *_args):
-        """Prefill the newest valid checkpoint without enabling resume implicitly."""
-        if self.edit_resume_checkpoint.text().strip():
-            return
-        latest = find_latest_resume_checkpoint(self.edit_out_dir.text().strip())
-        if latest:
-            self.edit_resume_checkpoint.setText(latest["path"])
 
     def stop_training(self):
         self.log_area.appendPlainText(tr("使用者請求中斷，正在向背景發送煞車訊號並準備保存權重..."))
@@ -332,13 +260,6 @@ class TabTraining(BaseTab):
             self.lbl_vram.setStyleSheet(f"font-size: 14px; font-weight: bold; color: {v_color};")
 
     def run_training(self):
-        # Commit any partially typed spin-box value before building the worker payload.
-        for spin in (
-            self.sp_epochs, self.sp_batch, self.sp_accum, self.sp_seqlen,
-            self.sp_lora_r, self.sp_lora_a,
-        ):
-            spin.interpretText()
-
         # 1. 取得並驗證輸入
         is_custom = self._is_custom_model_selected()
         raw_model_id = self.edit_custom_path.text() if is_custom else self.cb_model_id.currentText().strip()
@@ -353,13 +274,6 @@ class TabTraining(BaseTab):
         dataset_session_dir = os.path.join(dataset_dir, "active_session")
         if not os.path.exists(os.path.join(dataset_session_dir, "train.jsonl")) or not os.path.exists(os.path.join(dataset_session_dir, "val.jsonl")):
             return QMessageBox.warning(self, tr("警告"), tr("找不到編譯好的訓練集或驗證集 (train.jsonl / val.jsonl)！\n請先至分頁 3 執行「編譯訓練集」步驟。"))
-
-        resume_checkpoint = None
-        if self.chk_resume.isChecked():
-            try:
-                resume_checkpoint = validate_resume_checkpoint(self.edit_resume_checkpoint.text())["path"]
-            except ValueError as exc:
-                return QMessageBox.warning(self, tr("續訓 checkpoint 無效"), str(exc))
 
         try:
             lr_val = float(self.edit_lr.text().strip())
@@ -385,11 +299,8 @@ class TabTraining(BaseTab):
             "lora_r": self.sp_lora_r.value(),
             "lora_alpha": self.sp_lora_a.value(),
             "lora_dropout": self.sp_lora_dropout.value(),
-            "resume_from_checkpoint": resume_checkpoint,
             "ui_language": self.config.get("ui_language", "zh-tw")
         }
-
-        self._save_training_settings_now()
 
         self._is_user_aborted = False
         self.btn_stop.setEnabled(True)
@@ -420,10 +331,20 @@ class TabTraining(BaseTab):
             self.lbl_stats.setText(tr("狀態：微調訓練發生錯誤已停止。"))
             return str(d)
 
+        def on_train_progress(prog_data):
+            if getattr(self, "_is_user_aborted", False):
+                return
+            if prog_data.get("total", 0) > 0:
+                return
+            prog_msg = prog_data.get("msg", "")
+            if prog_msg:
+                self.lbl_stats.setText(tr("狀態：{msg}").format(msg=prog_msg))
+
         self.current_worker = self.app.execute_task(
             self.lockable_widgets, tr("執行模型微調中"), cmd, args=payload,
             succ_msg_cb=finish_msg_handler,
             callbacks={
+                "progress": on_train_progress,
                 "log": self.log_area.appendPlainText,
                 "finished": lambda s, m: [self.btn_stop.setEnabled(False), setattr(self, 'current_worker', None)],
                 "custom": self.handle_custom_event
