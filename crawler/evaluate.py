@@ -9,10 +9,12 @@ import time
 
 if __package__:
     from .yt_tool import core_utils
+    from .yt_tool.i18n import tr
     from .yt_tool.paths import CONFIG_FILE, DATA_DIR
     from .yt_tool.eval import dataset_stats, plotting, runner
 else:
     from yt_tool import core_utils
+    from yt_tool.i18n import tr
     from yt_tool.paths import CONFIG_FILE, DATA_DIR
     from yt_tool.eval import dataset_stats, plotting, runner
 
@@ -318,7 +320,7 @@ def _build_eval_run_params(run_id, command, args, test_videos, leaked_ids, model
     }
 
 
-def cmd_stats(args):
+def cmd_stats(args, log_cb=print):
     base_out_dir = core_utils.clean_path(args.out_dir)
     font_path = core_utils.clean_path(args.font_path)
     log_specs = _deduplicate_specs(list(getattr(args, "train_log", None) or []))
@@ -378,9 +380,10 @@ def cmd_stats(args):
     except BaseException:
         shutil.rmtree(run_dir, ignore_errors=True)
         raise
-    print(f"Dataset statistics and charts saved to: {run_dir}")
+    log_cb(f"Dataset statistics and charts saved to: {run_dir}")
+    return run_dir
 
-def cmd_eval(args):
+def cmd_eval(args, log_cb=print, progress_cb=None, cancel_event=None):
     if args.window_size <= 0 or args.stride < 0 or args.stride >= args.window_size or args.min_interval < 0:
         print(
             "[ERROR] Invalid parameters: require window_size > 0, 0 <= stride < window_size, and min_interval >= 0.",
@@ -402,8 +405,25 @@ def cmd_eval(args):
         models_provenance = {}
         used_pred_files = set()
         clean_test_dir = core_utils.clean_path(args.test_dir)
-        for name, path in models:
-            print(f"=== Running model [{name}]: {path} ===")
+        total_models = len(models)
+        total_videos = len(test_videos)
+        for model_index, (name, path) in enumerate(models):
+            if cancel_event is not None and cancel_event.is_set():
+                raise runner.EvalCancelledError("Evaluation cancelled by user.")
+            log_cb(f"=== Running model [{name}]: {path} ===")
+
+            def _model_progress(step, total, msg, current_model=model_index, model_name=name):
+                if progress_cb is None:
+                    return
+                if total <= 0:
+                    progress_cb(0, 0, f"[{model_name}] {msg}")
+                else:
+                    progress_cb(
+                        current_model * total_videos + step,
+                        total_models * total_videos,
+                        f"[{model_name}] {msg}",
+                    )
+
             records, model_meta = runner.run_model_on_test_videos(
                 test_videos=test_videos,
                 model_path=path,
@@ -413,9 +433,11 @@ def cmd_eval(args):
                 window_size=args.window_size,
                 stride=args.stride,
                 min_interval=args.min_interval,
-                log_cb=print,
+                log_cb=log_cb,
                 run_id=run_id,
                 test_dir=clean_test_dir,
+                cancel_event=cancel_event,
+                progress_cb=_model_progress,
             )
             base_safe = core_utils.sanitize_filename(name, max_len=48, default_fallback="model")
             safe_name = base_safe
@@ -433,6 +455,8 @@ def cmd_eval(args):
             models_provenance[name] = {"prediction_file": pred_file, **model_meta}
 
         eval_report = runner.evaluate_models(test_videos, model_preds)
+        if progress_cb is not None:
+            progress_cb(0, 0, tr("正在計算指標並繪製圖表..."))
         stats_meta, train_meta = _export_optional_stats_and_training_charts(
             run_dir,
             args,
@@ -457,7 +481,8 @@ def cmd_eval(args):
     except BaseException:
         shutil.rmtree(run_dir, ignore_errors=True)
         raise
-    print(f"Evaluation report and charts saved to: {run_dir}")
+    log_cb(f"Evaluation report and charts saved to: {run_dir}")
+    return run_dir, runner.extract_summary_metrics(eval_report)
 
 def cmd_plot(args):
     _validate_train_logs_or_exit(getattr(args, "train_log", None))
@@ -525,7 +550,7 @@ def _prompt_eval_argv():
     return argv
 
 
-def cmd_summarize(args):
+def cmd_summarize(args, log_cb=print):
     eval_dir = core_utils.clean_path(args.eval_dir)
     if not eval_dir or not os.path.isdir(eval_dir):
         print(f"[ERROR] Evaluation reports directory not found: {eval_dir}", file=sys.stderr)
@@ -548,8 +573,135 @@ def cmd_summarize(args):
         training_history_dir=hist_dir,
         fallback_history_dir=fallback_hist,
     )
-    print(f"Consolidated eval ({res['eval_rows']} rows) -> {res['eval_csv']}")
-    print(f"Consolidated training ({res['train_rows']} rows) -> {res['train_csv']}")
+    log_cb(f"Consolidated eval ({res['eval_rows']} rows) -> {res['eval_csv']}")
+    log_cb(f"Consolidated training ({res['train_rows']} rows) -> {res['train_csv']}")
+    return res
+
+
+def run_worker_task(payload, emit_cb, cancel_event):
+    """Background-worker entrypoint shared by the GUI evaluation tab and CLI."""
+    if not isinstance(payload, dict):
+        emit_cb("ERROR", tr("無效的評測參數配置！"))
+        sys.exit(1)
+
+    action = str(payload.get("action", "eval") or "eval").strip().lower()
+    out_dir = core_utils.clean_path(payload.get("out_dir", "")) or str(DATA_DIR / "eval_reports")
+    theme = str(payload.get("theme", "dark") or "dark")
+    lang = str(payload.get("lang", "zh-tw") or "zh-tw")
+
+    def _log(message):
+        emit_cb("LOG", str(message))
+
+    def _progress(step, total, message):
+        emit_cb("PROGRESS", {"step": step, "total": total, "msg": str(message)})
+
+    try:
+        if action == "eval":
+            test_dir = core_utils.clean_path(payload.get("test_dir", ""))
+            model_path = core_utils.clean_model_ref(payload.get("model_path", ""))
+            if not test_dir:
+                emit_cb("ERROR", tr("請先選擇測試資料夾或單一爬蟲 JSON 檔案！"))
+                sys.exit(1)
+            if not model_path:
+                emit_cb("ERROR", tr("請先選擇要評測的模型路徑或 Hugging Face ID！"))
+                sys.exit(1)
+
+            models = []
+            if payload.get("compare_baseline"):
+                baseline_ref = core_utils.clean_model_ref(payload.get("baseline_model", ""))
+                if not baseline_ref:
+                    emit_cb("ERROR", tr("已勾選對照組模型，請填寫對照組模型路徑或 Hugging Face ID！"))
+                    sys.exit(1)
+                models.append(("Base", baseline_ref))
+
+            main_name, main_ref = _parse_name_value(model_path)
+            if models and main_name == "Base":
+                main_name = "Model"
+            models.append((main_name, main_ref))
+
+            args = argparse.Namespace(
+                test_dir=test_dir,
+                model=models,
+                train_state=core_utils.clean_path(payload.get("train_state", "")),
+                skip_leaked=bool(payload.get("skip_leaked", False)),
+                base_override="",
+                quantization=str(payload.get("quantization", "4-bit (QLoRA - 最省 VRAM)")),
+                precision=str(payload.get("precision", "bfloat16")),
+                window_size=int(payload.get("window_size", 60)),
+                stride=int(payload.get("stride", 15)),
+                min_interval=int(payload.get("min_interval", 10)),
+                include_dataset_stats=bool(payload.get("include_dataset_stats", True)),
+                raw_dir="",
+                processed_dir="",
+                queue_file="",
+                history_file="",
+                train_log=[],
+                out_dir=out_dir,
+                theme=theme,
+                lang=lang,
+                font_path="",
+                cli_argv=["--worker-mode", "eval"],
+            )
+            run_dir, summary = cmd_eval(
+                args,
+                log_cb=_log,
+                progress_cb=_progress,
+                cancel_event=cancel_event,
+            )
+            emit_cb("EVAL_RESULT", {"action": "eval", "run_dir": run_dir, "summary": summary})
+            emit_cb("DONE", tr("批次評測與畫圖完成！報告已儲存至：\n{path}").format(path=run_dir))
+
+        elif action == "stats":
+            _progress(0, 0, tr("正在統計資料集並繪製圖表..."))
+            model_path = core_utils.clean_model_ref(payload.get("model_path", ""))
+            train_logs = []
+            if model_path and dataset_stats.resolve_train_log_target(model_path):
+                train_logs.append(_parse_name_value(model_path))
+            args = argparse.Namespace(
+                raw_dir="",
+                processed_dir="",
+                queue_file="",
+                history_file="",
+                train_log=train_logs,
+                out_dir=out_dir,
+                theme=theme,
+                lang=lang,
+                font_path="",
+                cli_argv=["--worker-mode", "stats"],
+            )
+            run_dir = cmd_stats(args, log_cb=_log)
+            emit_cb("EVAL_RESULT", {"action": "stats", "run_dir": run_dir, "summary": {}})
+            emit_cb("DONE", tr("資料與訓練圖表已產出至：\n{path}").format(path=run_dir))
+
+        elif action == "summarize":
+            _progress(0, 0, tr("正在彙整歷次評測與訓練總表..."))
+            args = argparse.Namespace(
+                eval_dir=out_dir,
+                training_history="",
+                out_dir="",
+                cli_argv=["--worker-mode", "summarize"],
+            )
+            result = cmd_summarize(args, log_cb=_log)
+            emit_cb("EVAL_RESULT", {"action": "summarize", "run_dir": out_dir, "summary": result})
+            emit_cb(
+                "DONE",
+                tr("歷次總表彙整完成（評測 {e} 筆 / 訓練 {t} 筆），儲存於：\n{path}").format(
+                    e=result["eval_rows"], t=result["train_rows"], path=out_dir
+                ),
+            )
+        else:
+            emit_cb("ERROR", tr("不支援的評測作業類型：{act}").format(act=action))
+            sys.exit(1)
+
+    except runner.EvalCancelledError:
+        emit_cb("STOPPED", tr("評測作業已由使用者安全中斷（未完成之半成品目錄已清除）。"))
+    except SystemExit as error:
+        if error.code not in (None, 0):
+            emit_cb("ERROR", tr("評測參數或輸入檔案檢查失敗，請查看終端日誌。"))
+            sys.exit(1)
+    except Exception as error:
+        emit_cb("ERROR", str(error))
+        sys.exit(1)
 
 
 def main(argv=None):

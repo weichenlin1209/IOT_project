@@ -19,6 +19,10 @@ _RUN_DIR_RE = re.compile(r"^(\d{8}_\d{6})_(stats|eval|plot)(?:_.*)?$")
 _RUN_SEQ_RE = re.compile(r"_seq(\d+)$")
 
 
+class EvalCancelledError(Exception):
+    """Raised when a batch evaluation run is cancelled by the user."""
+
+
 def prepare_run_directory(base_out_dir, command, label=""):
     """在 base_out_dir 下建立不重複的時間戳子資料夾，回傳 (run_id, run_dir)。"""
     return core_utils.prepare_timestamped_dir(base_out_dir, command, label=label)
@@ -202,12 +206,18 @@ def run_model_on_test_videos(
     log_cb=None,
     run_id="",
     test_dir="",
+    cancel_event=None,
+    progress_cb=None,
 ):
     """Load model once, run inference across test videos, and collect provenance metadata."""
     session = None
     records = []
     model_metadata = {}
     try:
+        if cancel_event is not None and cancel_event.is_set():
+            raise EvalCancelledError("Evaluation cancelled before model load.")
+        if progress_cb is not None:
+            progress_cb(0, len(test_videos), f"Loading model: {model_path}")
         session = inferencer.load_inference_session(
             model_path=model_path,
             base_model_override=base_model_override,
@@ -238,6 +248,10 @@ def run_model_on_test_videos(
 
         total = len(test_videos)
         for idx, vid_obj in enumerate(test_videos):
+            if cancel_event is not None and cancel_event.is_set():
+                raise EvalCancelledError("Evaluation cancelled by user.")
+            if progress_cb is not None:
+                progress_cb(idx + 1, total, f"[{idx + 1}/{total}] {vid_obj['video_id']}")
             if log_cb:
                 log_cb(f"[{idx + 1}/{total}] Inferring {vid_obj['video_id']} - {vid_obj['title'][:40]}")
             res = inferencer.infer_subtitles(
@@ -246,7 +260,10 @@ def run_model_on_test_videos(
                 window_size=window_size,
                 stride=stride,
                 min_interval=min_interval,
+                cancel_event=cancel_event,
             )
+            if res.get("cancelled"):
+                raise EvalCancelledError("Evaluation cancelled by user.")
             records.append({
                 "video_id": vid_obj["video_id"],
                 "title": vid_obj["title"],

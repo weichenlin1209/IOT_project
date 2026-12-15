@@ -1052,6 +1052,9 @@ def handle_cli_dispatch():
                     else:
                         from .yt_tool import inferencer
                         inferencer.task_real_inference_worker(payload_data, safe_emit, cancel_event)
+                elif task_type == "EVAL_TASK":
+                    from . import evaluate
+                    evaluate.run_worker_task(payload_data, safe_emit, cancel_event)
 
                 if has_fatal_error:
                     sys.exit(1)
@@ -2287,6 +2290,7 @@ from .yt_tool.ui.tabs.training import TabTraining
 
 
 from .yt_tool.ui.tabs.inference import TabInference
+from .yt_tool.ui.tabs.eval_tab import TabEval
 
 
 class TabSettings(BaseTab):
@@ -2551,6 +2555,7 @@ class YTToolBoxApp(QMainWindow):
             "t3_dataset": TabDataset(self),
             "t4_training": TabTraining(self),
             "t5_inference": TabInference(self),
+            "t7_eval": TabEval(self),
             "t6_settings": TabSettings(self)
         }
 

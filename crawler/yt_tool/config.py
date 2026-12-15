@@ -32,6 +32,7 @@ def _create_qt_signals():
             sync_duration_filter = Signal(int, int)
             sync_models_out = Signal(str)
             sync_inference_model = Signal(str)
+            sync_eval_model = Signal(str)
 
         _QT_SIGNALS_CLS = ConfigSignals
     return _QT_SIGNALS_CLS()
@@ -47,7 +48,7 @@ class ConfigManager:
         self.group_root = ["root_workspace", "t1_root_dir", "t2_root_dir", "t3_root_dir", "t4_root_dir"]
         self.group_crawler_out = ["crawler_output_dir", "t2_out_dir"]
         self.group_dataset_out = ["dataset_output_dir", "t3_out_dir"]
-        self.group_models_out = ["t4_output_dir", "t5_model_path"]
+        self.group_models_out = ["t4_output_dir", "t5_model_path", "t7_model_path"]
         
         self.ensure_directories()
         self.load()
@@ -121,7 +122,21 @@ class ConfigManager:
             "t5_min_interval": 10, "t5_use_mock": True,
             "t5_quantization": "4-bit (QLoRA - 最省 VRAM)",
             "t5_precision": "bfloat16",
-            "t5_base_model_override": ""
+            "t5_base_model_override": "",
+            "t7_test_dir": "",
+            "t7_use_leakage_guard": True,
+            "t7_model_path": "",
+            "t7_compare_baseline": False,
+            "t7_baseline_model": "meta-llama/Llama-3.2-3B-Instruct",
+            "t7_include_dataset_stats": True,
+            "t7_out_dir": "",
+            "t7_quantization": "4-bit (QLoRA - 最省 VRAM)",
+            "t7_precision": "bfloat16",
+            "t7_window_size": 60,
+            "t7_stride": 15,
+            "t7_min_interval": 10,
+            "t7_theme": "dark",
+            "t7_lang": "zh-tw",
         }
 
     def load(self):
@@ -264,6 +279,11 @@ class ConfigManager:
                         self.data["t5_model_path"] = new_models
                         self.signals.sync_inference_model.emit(new_models)
 
+                    current_t7 = self.data.get("t7_model_path", "")
+                    if not current_t7 or os.path.basename(os.path.dirname(os.path.normpath(current_t7))) == "Trained_Models":
+                        self.data["t7_model_path"] = new_models
+                        self.signals.sync_eval_model.emit(new_models)
+
             elif key in self.group_crawler_out:
                 for k in self.group_crawler_out: self.data[k] = value
                 self.signals.sync_crawler_out.emit(value)
@@ -274,6 +294,7 @@ class ConfigManager:
                 for k in self.group_models_out: self.data[k] = value
                 self.signals.sync_models_out.emit(value)
                 self.signals.sync_inference_model.emit(value)
+                self.signals.sync_eval_model.emit(value)
 
         # 🛡️ 智慧多語系熱更新
         if key == "ui_language":

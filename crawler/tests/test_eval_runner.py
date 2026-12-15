@@ -924,5 +924,107 @@ class EvalRunnerAndCliTests(unittest.TestCase):
             self.assertEqual(train_rows[0]["LoRA_r"], "16")
 
 
+    def test_eval_cancellation_cleans_up_partial_run_dir_and_emits_stopped(self):
+        import threading
+
+        with tempfile.TemporaryDirectory() as tmp:
+            test_file = os.path.join(tmp, "sample.json")
+            out_dir = os.path.join(tmp, "reports")
+            model_dir = os.path.join(tmp, "final_model")
+            os.makedirs(model_dir)
+            with open(test_file, "w", encoding="utf-8") as f:
+                json.dump(self._sample_video_json("vid_cancel_1"), f)
+
+            cancel_event = threading.Event()
+            cancel_event.set()
+            emitted = []
+
+            def emit_cb(event_name, data):
+                emitted.append((event_name, data))
+
+            evaluate.run_worker_task(
+                {
+                    "action": "eval",
+                    "test_dir": test_file,
+                    "model_path": model_dir,
+                    "out_dir": out_dir,
+                    "include_dataset_stats": False,
+                    "lang": "en",
+                },
+                emit_cb,
+                cancel_event,
+            )
+
+            self.assertEqual([event_name for event_name, _ in emitted], ["STOPPED"])
+            self.assertTrue(os.path.isdir(out_dir))
+            self.assertEqual(os.listdir(out_dir), [])
+
+    def test_run_worker_task_supports_eval_stats_and_summarize(self):
+        import threading
+
+        with tempfile.TemporaryDirectory() as tmp:
+            test_file = os.path.join(tmp, "sample.json")
+            out_dir = os.path.join(tmp, "reports")
+            model_dir = os.path.join(tmp, "final_model")
+            os.makedirs(model_dir)
+            with open(test_file, "w", encoding="utf-8") as f:
+                json.dump(self._sample_video_json("vid_worker_1"), f)
+            with open(os.path.join(model_dir, "trainer_state.json"), "w", encoding="utf-8") as f:
+                json.dump({"log_history": [{"step": 1, "epoch": 1.0, "loss": 1.4, "eval_loss": 1.5}]}, f)
+
+            fake_result = {
+                "text": "00:00 - Intro\n02:00 - Main Part\n04:00 - Wrap Up",
+                "clusters": [
+                    {"start_time": 0.0, "title": "Intro"},
+                    {"start_time": 120.0, "title": "Main Part"},
+                    {"start_time": 240.0, "title": "Wrap Up"},
+                ],
+                "raw_windows": [{"local_count": 3, "raw_output": "[1] Main Part\n[2] Wrap Up"}],
+                "elapsed_sec": 0.8,
+                "cancelled": False,
+            }
+
+            cancel_event = threading.Event()
+            eval_events = []
+            with patch("yt_tool.inferencer.load_inference_session", return_value={"resolved_dir": model_dir, "base_target": model_dir, "is_adapter": True}), \
+                 patch("yt_tool.inferencer.infer_subtitles", return_value=fake_result), \
+                 patch("yt_tool.inferencer.close_inference_session"):
+                evaluate.run_worker_task(
+                    {
+                        "action": "eval",
+                        "test_dir": test_file,
+                        "model_path": model_dir,
+                        "out_dir": out_dir,
+                        "include_dataset_stats": False,
+                        "lang": "en",
+                    },
+                    lambda event_name, data: eval_events.append((event_name, data)),
+                    cancel_event,
+                )
+
+            self.assertIn("EVAL_RESULT", [event_name for event_name, _ in eval_events])
+            self.assertIn("DONE", [event_name for event_name, _ in eval_events])
+            eval_dir = self._find_latest_run_dir(out_dir, "eval")
+            self.assertTrue(os.path.isfile(os.path.join(eval_dir, "03_training_curves.png")))
+            self.assertTrue(os.path.isfile(os.path.join(eval_dir, "04_eval_metrics_comparison.png")))
+
+            stats_events = []
+            evaluate.run_worker_task(
+                {"action": "stats", "model_path": model_dir, "out_dir": out_dir, "lang": "en"},
+                lambda event_name, data: stats_events.append((event_name, data)),
+                cancel_event,
+            )
+            self.assertIn("DONE", [event_name for event_name, _ in stats_events])
+
+            summary_events = []
+            evaluate.run_worker_task(
+                {"action": "summarize", "out_dir": out_dir},
+                lambda event_name, data: summary_events.append((event_name, data)),
+                cancel_event,
+            )
+            self.assertIn("DONE", [event_name for event_name, _ in summary_events])
+            self.assertTrue(os.path.isfile(os.path.join(out_dir, "consolidated_eval_table.csv")))
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -7,5 +7,6 @@ DEFAULT_TABS = [
     {"id": "t3_dataset", "name": "3. 資料清洗與微調集建構"},
     {"id": "t4_training", "name": "4. SLM 模型微調工坊"},
     {"id": "t5_inference", "name": "5. 語意分段與推論終端"},
+    {"id": "t7_eval", "name": "📊 事後評測與視覺化"},
     {"id": "t6_settings", "name": "6. 系統設定與外觀"},
 ]
