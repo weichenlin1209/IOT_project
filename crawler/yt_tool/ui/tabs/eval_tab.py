@@ -88,20 +88,14 @@ class TabEval(BaseTab):
                 self.edit_model_path.setText(fallback_model)
 
         self.chk_compare = self.bind_check("t7_compare_baseline", tr("加入對照組模型同時進行量化對比"))
+        form_m.addRow(self.chk_compare)
         self.edit_baseline = self.make_path_row(
             form_m, "對照組模型 (選填)", "t7_baseline_model", False, "All",
             placeholder="例如 meta-llama/Llama-3.2-3B-Instruct...",
             allow_hub_id=True,
         )
-
-        def sync_baseline_enabled(checked):
-            self.edit_baseline.setEnabled(checked)
-            if hasattr(self.edit_baseline, "browse_btn") and self.edit_baseline.browse_btn:
-                self.edit_baseline.browse_btn.setEnabled(checked)
-
-        self.chk_compare.toggled.connect(sync_baseline_enabled)
-        sync_baseline_enabled(self.chk_compare.isChecked())
-        form_m.addRow(self.chk_compare)
+        self.chk_compare.toggled.connect(self._sync_baseline_enabled)
+        self._sync_baseline_enabled(self.chk_compare.isChecked())
 
         self.chk_stats = self.bind_check("t7_include_dataset_stats", tr("一併產出爬蟲漏斗與資料集分布圖 (01~02)"))
         form_m.addRow(self.chk_stats)
@@ -237,6 +231,11 @@ class TabEval(BaseTab):
         if path:
             self.edit_test_path.setText(path)
 
+    def _sync_baseline_enabled(self, checked):
+        self.edit_baseline.setEnabled(checked)
+        if hasattr(self.edit_baseline, "browse_btn") and self.edit_baseline.browse_btn:
+            self.edit_baseline.browse_btn.setEnabled(checked)
+
     def _resolved_out_dir(self):
         custom_dir = core_utils.clean_path(self.edit_out_dir.text())
         return custom_dir if custom_dir else str(DATA_DIR / "eval_reports")
@@ -344,14 +343,7 @@ class TabEval(BaseTab):
             self.current_worker = None
             self.pbar_eval.setRange(0, 100)
             self.pbar_eval.setValue(100 if s else 0)
-            if self.chk_compare.isChecked():
-                self.edit_baseline.setEnabled(True)
-                if hasattr(self.edit_baseline, "browse_btn") and self.edit_baseline.browse_btn:
-                    self.edit_baseline.browse_btn.setEnabled(True)
-            else:
-                self.edit_baseline.setEnabled(False)
-                if hasattr(self.edit_baseline, "browse_btn") and self.edit_baseline.browse_btn:
-                    self.edit_baseline.browse_btn.setEnabled(False)
+            self._sync_baseline_enabled(self.chk_compare.isChecked())
 
         def finish_msg_handler(s, d, dummy_i):
             if getattr(self, "_is_user_aborted", False):

@@ -54,8 +54,6 @@ class EvalStatsTests(unittest.TestCase):
             trainer_state = os.path.join(tmp, "trainer_state.json")
             with open(trainer_state, "w", encoding="utf-8") as f:
                 json.dump({
-                    "eval_steps": 500,
-                    "global_step": 2,
                     "log_history": [
                         {"step": 1, "epoch": 0.5, "loss": 2.1, "learning_rate": 2e-4},
                         {"step": 2, "epoch": 1.0, "eval_loss": 1.7},
@@ -204,6 +202,29 @@ class EvalStatsTests(unittest.TestCase):
 
             parsed_missing = dataset_stats.parse_training_logs(exported, run_name="Base", strict_run_name=True)
             self.assertEqual(parsed_missing["train_steps"], [])
+
+
+    def test_parse_training_logs_handles_hf_trainer_state_with_int_or_null_eval_steps(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            for idx, eval_steps_value in enumerate((500, None)):
+                state_path = os.path.join(tmp, f"hf_state_{idx}.json")
+                with open(state_path, "w", encoding="utf-8") as f:
+                    json.dump({
+                        "epoch": 2.0,
+                        "eval_steps": eval_steps_value,
+                        "global_step": 100,
+                        "log_history": [
+                            {"step": 50, "epoch": 1.0, "loss": 1.6, "learning_rate": 2e-4},
+                            {"step": 50, "epoch": 1.0, "eval_loss": 1.5},
+                            {"step": 100, "epoch": 2.0, "loss": 1.2, "learning_rate": 1e-4},
+                            {"step": 100, "epoch": 2.0, "eval_loss": 1.3},
+                        ],
+                    }, f)
+
+                parsed = dataset_stats.parse_training_logs(state_path)
+                self.assertEqual(len(parsed["train_steps"]), 2)
+                self.assertEqual(len(parsed["eval_steps"]), 2)
+                self.assertEqual(parsed["eval_steps"][1]["eval_loss"], 1.3)
 
 
 if __name__ == "__main__":

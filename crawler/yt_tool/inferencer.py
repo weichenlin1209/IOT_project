@@ -8,6 +8,7 @@ import json
 import os
 import sys
 import time
+from traceback import format_exc
 
 from . import core_utils
 from .i18n import tr
@@ -178,7 +179,7 @@ def load_inference_session(
         "model": model,
         "tokenizer": tokenizer,
         "torch": torch,
-        "eos_ids": eos_ids[0] if len(eos_ids) == 1 else (eos_ids or None),
+        "eos_ids": eos_ids or None,
         "resolved_dir": resolved_dir,
         "base_target": base_target,
         "is_adapter": is_adapter,
@@ -343,6 +344,7 @@ def task_real_inference_worker(payload, emit_cb, cancel_event):
         emit_cb("INFERENCE_RESULT", {"text": res["text"], "count": len(res["clusters"])})
         emit_cb("DONE", tr("推論完成，共產出 {count} 個章節。").format(count=len(res["clusters"])))
     except Exception as err:
+        emit_cb("LOG", f"[Exception Traceback]\n{format_exc()}")
         emit_cb("ERROR", str(err))
         sys.exit(1)
     finally:

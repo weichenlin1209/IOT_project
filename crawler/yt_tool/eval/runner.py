@@ -149,20 +149,19 @@ def load_test_videos(test_path, train_state_path="", skip_leaked=False):
                 raw = json.load(f)
         except Exception:
             continue
-        if not isinstance(raw, dict) or not raw.get("subtitles") or not raw.get("chapters"):
+        raw_subs = raw.get("subtitles") if isinstance(raw, dict) else None
+        raw_chaps = raw.get("chapters") if isinstance(raw, dict) else None
+        if not isinstance(raw_subs, list) or not isinstance(raw_chaps, list) or not raw_subs or not raw_chaps:
             continue
 
         vid = str(raw.get("video_id") or os.path.splitext(fname)[0])
         if vid in seen_vids:
             continue
-        seen_vids.add(vid)
-        if vid in train_vids:
-            leaked_ids.append(vid)
-            if skip_leaked:
-                continue
 
         clean_subs = []
-        for sub in raw.get("subtitles") or []:
+        for sub in raw_subs:
+            if not isinstance(sub, dict):
+                continue
             cleaned = core_utils.clean_subtitle_text(sub.get("text") or "", filter_noise=True)
             if cleaned:
                 clean_subs.append({"start": float(sub.get("start") or 0.0), "text": cleaned})
@@ -174,8 +173,17 @@ def load_test_videos(test_path, train_state_path="", skip_leaked=False):
                 "start_time": float(c.get("start_time") or 0.0),
                 "title": core_utils.clean_subtitle_text(c.get("title") or "", filter_noise=False) or "Untitled Chapter",
             }
-            for c in (raw.get("chapters") or [])
+            for c in raw_chaps
+            if isinstance(c, dict)
         ]
+        if not clean_chaps:
+            continue
+
+        seen_vids.add(vid)
+        if vid in train_vids:
+            leaked_ids.append(vid)
+            if skip_leaked:
+                continue
         clean_chaps.sort(key=lambda item: item["start_time"])
 
         dur = float(raw.get("duration") or 0.0)

@@ -6,6 +6,7 @@ import os
 import shutil
 import sys
 import time
+from traceback import format_exc
 
 if __package__:
     from .yt_tool import core_utils
@@ -278,6 +279,27 @@ def _export_optional_stats_and_training_charts(
 
     return stats_meta, train_meta
 
+
+def _safe_export_optional_charts(
+    run_dir,
+    args,
+    models_provenance=None,
+    fallback_to_saved_dirs=False,
+    log_cb=print,
+):
+    try:
+        return _export_optional_stats_and_training_charts(
+            run_dir,
+            args,
+            models_provenance=models_provenance,
+            fallback_to_saved_dirs=fallback_to_saved_dirs,
+            always_write_stats=False,
+        )
+    except Exception as exc:
+        log_cb(f"[WARNING] 附加統計或訓練圖表產出失敗（不影響主要評測報表）: {exc}")
+        return {}, {}
+
+
 def _build_run_label(names):
     if not names:
         return ""
@@ -348,11 +370,12 @@ def cmd_stats(args, log_cb=print):
         )
         has_explicit_logs = bool(log_specs)
 
+        force_saved_stats = bool(getattr(args, "include_dataset_stats", False))
         stats_meta, train_meta = _export_optional_stats_and_training_charts(
             run_dir,
             args,
-            fallback_to_saved_dirs=not (has_explicit_dirs or (has_explicit_logs and not has_explicit_data)),
-            always_write_stats=has_explicit_data or (not has_explicit_logs),
+            fallback_to_saved_dirs=force_saved_stats or not (has_explicit_dirs or (has_explicit_logs and not has_explicit_data)),
+            always_write_stats=has_explicit_data or force_saved_stats or (not has_explicit_logs),
         )
         if (
             stats_meta.get("raw_video_count", 0) == 0
@@ -382,6 +405,19 @@ def cmd_stats(args, log_cb=print):
         raise
     log_cb(f"Dataset statistics and charts saved to: {run_dir}")
     return run_dir
+
+
+def _cleanup_run_dir_if_empty_or_cancelled(run_dir, exc):
+    if isinstance(exc, runner.EvalCancelledError):
+        shutil.rmtree(run_dir, ignore_errors=True)
+        return
+    has_artifacts = os.path.isdir(run_dir) and any(
+        filename == "eval_report.json" or filename.startswith("predictions_")
+        for filename in os.listdir(run_dir)
+    )
+    if not has_artifacts:
+        shutil.rmtree(run_dir, ignore_errors=True)
+
 
 def cmd_eval(args, log_cb=print, progress_cb=None, cancel_event=None):
     if args.window_size <= 0 or args.stride < 0 or args.stride >= args.window_size or args.min_interval < 0:
@@ -457,12 +493,12 @@ def cmd_eval(args, log_cb=print, progress_cb=None, cancel_event=None):
         eval_report = runner.evaluate_models(test_videos, model_preds)
         if progress_cb is not None:
             progress_cb(0, 0, tr("正在計算指標並繪製圖表..."))
-        stats_meta, train_meta = _export_optional_stats_and_training_charts(
+        stats_meta, train_meta = _safe_export_optional_charts(
             run_dir,
             args,
             models_provenance=models_provenance,
             fallback_to_saved_dirs=bool(getattr(args, "include_dataset_stats", False)),
-            always_write_stats=False,
+            log_cb=log_cb,
         )
         runner.save_eval_outputs(
             run_dir, eval_report, test_videos, leaked_ids,
@@ -478,8 +514,10 @@ def cmd_eval(args, log_cb=print, progress_cb=None, cancel_event=None):
 
         runner.save_run_params(run_dir, run_params)
         runner.prune_old_runs(base_out_dir, keep_latest=10)
-    except BaseException:
-        shutil.rmtree(run_dir, ignore_errors=True)
+    except BaseException as exc:
+        _cleanup_run_dir_if_empty_or_cancelled(run_dir, exc)
+        if os.path.isdir(run_dir):
+            log_cb(f"[WARNING] 後續步驟失敗，已保留既有輸出檔案於: {run_dir}")
         raise
     log_cb(f"Evaluation report and charts saved to: {run_dir}")
     return run_dir, runner.extract_summary_metrics(eval_report)
@@ -511,12 +549,11 @@ def cmd_plot(args):
     label = _build_run_label([name for name, dummy_path in preds])
     run_id, run_dir = runner.prepare_run_directory(base_out_dir, "plot", label=label)
     try:
-        stats_meta, train_meta = _export_optional_stats_and_training_charts(
+        stats_meta, train_meta = _safe_export_optional_charts(
             run_dir,
             args,
             models_provenance=models_provenance,
             fallback_to_saved_dirs=bool(getattr(args, "include_dataset_stats", False)),
-            always_write_stats=False,
         )
         runner.save_eval_outputs(
             run_dir, eval_report, test_videos, leaked_ids,
@@ -532,8 +569,10 @@ def cmd_plot(args):
 
         runner.save_run_params(run_dir, run_params)
         runner.prune_old_runs(base_out_dir, keep_latest=10)
-    except BaseException:
-        shutil.rmtree(run_dir, ignore_errors=True)
+    except BaseException as exc:
+        _cleanup_run_dir_if_empty_or_cancelled(run_dir, exc)
+        if os.path.isdir(run_dir):
+            print(f"[WARNING] 後續步驟失敗，已保留既有輸出檔案於: {run_dir}", file=sys.stderr)
         raise
     print(f"Offline evaluation report and charts saved to: {run_dir}")
 
@@ -663,6 +702,7 @@ def run_worker_task(payload, emit_cb, cancel_event):
                 queue_file="",
                 history_file="",
                 train_log=train_logs,
+                include_dataset_stats=bool(payload.get("include_dataset_stats", True)),
                 out_dir=out_dir,
                 theme=theme,
                 lang=lang,
@@ -700,6 +740,7 @@ def run_worker_task(payload, emit_cb, cancel_event):
             emit_cb("ERROR", tr("評測參數或輸入檔案檢查失敗，請查看終端日誌。"))
             sys.exit(1)
     except Exception as error:
+        emit_cb("LOG", f"[Exception Traceback]\n{format_exc()}")
         emit_cb("ERROR", str(error))
         sys.exit(1)
 
@@ -710,6 +751,7 @@ def main(argv=None):
 
     p_stats = sub.add_parser("stats", help="Generate crawler funnel, dataset distributions, and training curve charts.")
     _add_optional_context_args(p_stats)
+    p_stats.add_argument("--include-dataset-stats", action="store_true", help="Also bundle crawler funnel & dataset distribution charts using saved config dirs.")
     _add_common_plot_args(p_stats)
     p_stats.set_defaults(func=cmd_stats)
 

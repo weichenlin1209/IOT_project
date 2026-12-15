@@ -88,14 +88,15 @@ def collect_crawler_and_dataset_stats(
                 if not fname.endswith(".json"):
                     continue
                 data = _load_json_safe(os.path.join(root, fname), None)
-                if not isinstance(data, dict) or "subtitles" not in data:
+                if not isinstance(data, dict) or not isinstance(data.get("subtitles"), list):
                     continue
                 raw_video_count += 1
                 dur_sec = float(data.get("duration") or 0.0)
                 if dur_sec > 0.0:
                     durations_min.append(dur_sec / 60.0)
-                chapters_per_video.append(len(data.get("chapters") or []))
-                subtitles_per_video.append(len(data.get("subtitles") or []))
+                chapters_val = data.get("chapters")
+                chapters_per_video.append(len(chapters_val) if isinstance(chapters_val, list) else 0)
+                subtitles_per_video.append(len(data["subtitles"]))
 
     if funnel["success"] == 0 and raw_video_count > 0:
         funnel["success"] = raw_video_count
@@ -115,7 +116,7 @@ def collect_crawler_and_dataset_stats(
                 st = str(info.get("status", "UNKNOWN"))
                 state_status_counts[st] = state_status_counts.get(st, 0) + 1
                 if st in ("STAGED", "TRAINED"):
-                    chunks_per_video.append(int(info.get("chunks_count", 0)))
+                    chunks_per_video.append(_safe_int(info.get("chunks_count"), 0))
 
         summary_data = _load_json_safe(os.path.join(processed_dir, "dataset_summary.json"), {})
         session_dir = os.path.join(processed_dir, "active_session")
@@ -129,8 +130,10 @@ def collect_crawler_and_dataset_stats(
                             continue
                         try:
                             obj = json.loads(stripped)
-                            msgs = obj.get("messages") or []
-                            ans = str(msgs[-1].get("content", "") if msgs else "").strip()
+                            msgs = obj.get("messages") if isinstance(obj, dict) else None
+                            if not isinstance(msgs, list) or not msgs or not isinstance(msgs[-1], dict):
+                                continue
+                            ans = str(msgs[-1].get("content", "")).strip()
                             if ans == "None":
                                 neg_chunks += 1
                             elif ans:
@@ -287,12 +290,14 @@ def parse_training_logs(source_path, run_name="", strict_run_name=False):
 
     if target.lower().endswith(".json"):
         data = _load_json_safe(target, {})
-        is_exported_logs = isinstance(data, dict) and (
-            "runs_data" in data
+        if not isinstance(data, dict):
+            return {"train_steps": [], "eval_steps": [], "epoch_summary": [], "training_params": {}}
+        is_exported_log = (
+            isinstance(data.get("runs_data"), dict)
             or isinstance(data.get("train_steps"), list)
-            or isinstance(data.get("eval_steps"), list)
+            or (isinstance(data.get("eval_steps"), list) and "log_history" not in data)
         )
-        if is_exported_logs:
+        if is_exported_log:
             selected = data
             runs_data = data.get("runs_data")
             if isinstance(runs_data, dict) and runs_data:
@@ -308,8 +313,10 @@ def parse_training_logs(source_path, run_name="", strict_run_name=False):
 
             if not isinstance(selected, dict):
                 return {"train_steps": [], "eval_steps": [], "epoch_summary": [], "training_params": {}}
-            t_steps = [dict(item) for item in (selected.get("train_steps") or []) if isinstance(item, dict)]
-            e_steps = [dict(item) for item in (selected.get("eval_steps") or []) if isinstance(item, dict)]
+            raw_t_steps = selected.get("train_steps")
+            raw_e_steps = selected.get("eval_steps")
+            t_steps = [dict(item) for item in raw_t_steps if isinstance(item, dict)] if isinstance(raw_t_steps, list) else []
+            e_steps = [dict(item) for item in raw_e_steps if isinstance(item, dict)] if isinstance(raw_e_steps, list) else []
             ep_sum = selected.get("epoch_summary")
             if not isinstance(ep_sum, list):
                 ep_sum = compute_epoch_summary(t_steps, e_steps)
@@ -323,9 +330,11 @@ def parse_training_logs(source_path, run_name="", strict_run_name=False):
                 "training_params": t_params,
             }
 
-        for idx, item in enumerate(data.get("log_history") or []):
-            if isinstance(item, dict):
-                _append_log_dict(item, default_step=idx + 1)
+        log_hist = data.get("log_history")
+        if isinstance(log_hist, list):
+            for idx, item in enumerate(log_hist):
+                if isinstance(item, dict):
+                    _append_log_dict(item, default_step=idx + 1)
 
         return {
             "train_steps": train_steps,
