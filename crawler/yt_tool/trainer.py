@@ -4,7 +4,6 @@ Loads heavy ML dependencies ONLY when executed in the background subprocess.
 """
 
 import json
-import math
 import os
 import re
 import inspect
@@ -15,187 +14,6 @@ from . import core_utils
 from .i18n import tr
 
 _TRAIN_RUN_DIR_RE = re.compile(r"^(\d{8}_\d{6})_train(?:_.*)?$")
-
-
-def token_length_distribution(lengths, max_seq_len):
-    """Summarize token lengths using nearest-rank P99 and truncation counts."""
-    clean_lengths = []
-    for value in lengths:
-        if value is None or isinstance(value, bool):
-            continue
-        try:
-            length = int(value)
-        except (TypeError, ValueError, OverflowError):
-            continue
-        if length >= 0:
-            clean_lengths.append(length)
-
-    clean_lengths.sort()
-    sample_count = len(clean_lengths)
-    over_limit_count = sum(length > max_seq_len for length in clean_lengths)
-    p99_index = max(0, math.ceil(sample_count * 0.99) - 1) if sample_count else None
-    return {
-        "sample_count": sample_count,
-        "p99": clean_lengths[p99_index] if p99_index is not None else 0,
-        "max": clean_lengths[-1] if clean_lengths else 0,
-        "over_limit_count": over_limit_count,
-        "over_limit_rate": over_limit_count / sample_count if sample_count else 0.0,
-    }
-
-
-def _encoded_token_count(encoded):
-    """Count input tokens from either a token sequence or BatchEncoding."""
-    input_ids = encoded.get("input_ids") if hasattr(encoded, "get") else encoded
-    if input_ids is None:
-        return 0
-
-    shape = getattr(input_ids, "shape", None)
-    if shape:
-        return int(shape[-1])
-
-    if isinstance(input_ids, (list, tuple)) and input_ids:
-        first = input_ids[0]
-        if isinstance(first, (list, tuple)):
-            return len(first)
-    try:
-        return len(input_ids)
-    except TypeError:
-        return 0
-
-
-def inspect_dataset_token_lengths(dataset, tokenizer, max_seq_len):
-    """Measure chat-template token lengths per split without mutating samples."""
-    report = {}
-    for split_name, split_data in dataset.items():
-        lengths = []
-        over_limit_indices = []
-        for sample_index, sample in enumerate(split_data, 1):
-            messages = sample.get("messages") if isinstance(sample, dict) else None
-            if not isinstance(messages, list):
-                lengths.append(0)
-            else:
-                encoded = tokenizer.apply_chat_template(
-                    messages,
-                    tokenize=True,
-                    add_generation_prompt=True,
-                )
-                lengths.append(_encoded_token_count(encoded))
-            if lengths[-1] > max_seq_len:
-                # Keep indices one-based for readable diagnostics and reports.
-                over_limit_indices.append(sample_index)
-
-        split_report = token_length_distribution(lengths, max_seq_len)
-        split_report["over_limit_indices"] = over_limit_indices
-        report[split_name] = split_report
-    return report
-
-
-def exclude_overlength_examples(dataset, report):
-    """Remove reported one-based sample indices from each mutable dataset split."""
-    excluded = {}
-    for split_name, split_report in report.items():
-        if split_name not in dataset:
-            split_report.pop("over_limit_indices", None)
-            continue
-
-        split_data = dataset[split_name]
-        raw_indices = split_report.pop("over_limit_indices", [])
-        excluded_indices = sorted({
-            int(index)
-            for index in raw_indices
-            if isinstance(index, int)
-            and not isinstance(index, bool)
-            and 1 <= index <= len(split_data)
-        })
-        excluded_zero_based = {index - 1 for index in excluded_indices}
-        kept_indices = [
-            index for index in range(len(split_data))
-            if index not in excluded_zero_based
-        ]
-
-        if hasattr(split_data, "select"):
-            dataset[split_name] = split_data.select(kept_indices)
-        else:
-            dataset[split_name] = [split_data[index] for index in kept_indices]
-        excluded[split_name] = {
-            "count": len(excluded_indices),
-            "indices": excluded_indices,
-        }
-    return excluded
-
-
-def checkpoint_strategy_args(has_validation, eval_strategy_key="eval_strategy"):
-    """Build aligned step-based save/eval arguments across Transformers versions."""
-    enabled = bool(has_validation)
-    args = {
-        eval_strategy_key: "steps" if enabled else "no",
-        "save_strategy": "steps",
-        "save_steps": 1000,
-        "load_best_model_at_end": enabled,
-    }
-    if enabled:
-        args.update({
-            "eval_steps": 1000,
-            "metric_for_best_model": "eval_loss",
-            "greater_is_better": False,
-        })
-    return args
-
-
-def validate_resume_checkpoint(checkpoint_path):
-    """Validate that a LoRA checkpoint contains all state required to resume."""
-    path = os.path.abspath(os.fspath(checkpoint_path))
-    if not os.path.isdir(path):
-        raise ValueError(f"Checkpoint directory not found: {path}")
-
-    required_files = (
-        "trainer_state.json",
-        "adapter_config.json",
-        "adapter_model.safetensors",
-        "optimizer.pt",
-        "scheduler.pt",
-        "rng_state.pth",
-    )
-    for filename in required_files:
-        if not os.path.isfile(os.path.join(path, filename)):
-            raise ValueError(f"Incomplete checkpoint; missing {filename}: {path}")
-
-    try:
-        with open(os.path.join(path, "trainer_state.json"), "r", encoding="utf-8") as state_file:
-            trainer_state = json.load(state_file)
-    except (OSError, json.JSONDecodeError) as error:
-        raise ValueError(f"Invalid trainer_state.json: {path}") from error
-
-    if not isinstance(trainer_state, dict):
-        raise ValueError(f"Invalid trainer_state.json: {path}")
-    try:
-        global_step = int(trainer_state["global_step"])
-    except (KeyError, TypeError, ValueError, OverflowError) as error:
-        raise ValueError(f"trainer_state.json has no valid global_step: {path}") from error
-    if global_step < 0:
-        raise ValueError(f"trainer_state.json has an invalid global_step: {path}")
-
-    return {"path": path, "global_step": global_step}
-
-
-def find_latest_resume_checkpoint(output_dir):
-    """Return the highest-step complete checkpoint, ignoring incomplete folders."""
-    root = os.fspath(output_dir)
-    if not os.path.isdir(root):
-        return None
-
-    candidates = []
-    for entry in os.listdir(root):
-        match = re.fullmatch(r"checkpoint-(\d+)", entry)
-        if match:
-            candidates.append((int(match.group(1)), os.path.join(root, entry)))
-
-    for _step, checkpoint_path in sorted(candidates, reverse=True):
-        try:
-            return validate_resume_checkpoint(checkpoint_path)
-        except ValueError:
-            continue
-    return None
 
 
 def archive_training_cycle(out_dir, source_dir, checkpoint_type="final_model", keep_latest=10, cycle_dir=""):
@@ -474,9 +292,9 @@ def task_training_worker(payload, emit_cb, cancel_event):
                 )
 
         # 5. 動態訓練參數與套件版本相容適配
+        eval_val = "epoch" if "val" in dataset else "no"
         ta_params = inspect.signature(TrainingArguments).parameters
         sft_params = inspect.signature(SFTTrainer).parameters
-        eval_strategy_key = "eval_strategy" if "eval_strategy" in ta_params else "evaluation_strategy"
 
         num_workers = int(payload.get("dataloader_workers", 0 if os.name == "nt" else 4))
         if os.name == "nt" and num_workers > 0:
@@ -492,6 +310,7 @@ def task_training_worker(payload, emit_cb, cancel_event):
             "optim": optimizer_name,
             "dataloader_num_workers": num_workers,
             "logging_steps": 1,
+            "save_strategy": "epoch",
             "fp16": (compute_dtype == torch.float16),
             "bf16": (compute_dtype == torch.bfloat16),
             "max_grad_norm": 0.3,
@@ -499,7 +318,10 @@ def task_training_worker(payload, emit_cb, cancel_event):
             "report_to": "none",
             "gradient_checkpointing": use_grad_chk,
         }
-        args_kwargs.update(checkpoint_strategy_args("val" in dataset, eval_strategy_key))
+        if "eval_strategy" in ta_params:
+            args_kwargs["eval_strategy"] = eval_val
+        else:
+            args_kwargs["evaluation_strategy"] = eval_val
 
         if "warmup_ratio" in ta_params:
             args_kwargs["warmup_ratio"] = 0.03
