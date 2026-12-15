@@ -54,6 +54,8 @@ class EvalStatsTests(unittest.TestCase):
             trainer_state = os.path.join(tmp, "trainer_state.json")
             with open(trainer_state, "w", encoding="utf-8") as f:
                 json.dump({
+                    "eval_steps": 500,
+                    "global_step": 2,
                     "log_history": [
                         {"step": 1, "epoch": 0.5, "loss": 2.1, "learning_rate": 2e-4},
                         {"step": 2, "epoch": 1.0, "eval_loss": 1.7},

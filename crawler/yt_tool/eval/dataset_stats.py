@@ -287,7 +287,12 @@ def parse_training_logs(source_path, run_name="", strict_run_name=False):
 
     if target.lower().endswith(".json"):
         data = _load_json_safe(target, {})
-        if isinstance(data, dict) and ("runs_data" in data or "train_steps" in data or "eval_steps" in data):
+        is_exported_logs = isinstance(data, dict) and (
+            "runs_data" in data
+            or isinstance(data.get("train_steps"), list)
+            or isinstance(data.get("eval_steps"), list)
+        )
+        if is_exported_logs:
             selected = data
             runs_data = data.get("runs_data")
             if isinstance(runs_data, dict) and runs_data:
