@@ -26,7 +26,17 @@ YouTube 來源解析、字幕採集、資料集建構與語意推論工具。
 crawler\setup_env.bat
 ```
 
-### Linux / macOS
+### Linux（AMD Radeon RX 9060 XT / gfx1200）
+
+在專案根目錄執行，安裝 ROCm 10.2 專用 PyTorch 與專案套件：
+
+```bash
+./crawler/setup_env.sh --rocm
+```
+
+此設定使用 `crawler/requirements-rocm-gfx1200.txt`，不可改用一般 CUDA 版 PyTorch。
+
+### Linux / macOS（其他硬體）
 
 ```bash
 python3 -m venv venv
