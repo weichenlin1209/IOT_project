@@ -1,14 +1,10 @@
 # YouTube 章節推論 Web 服務
 
-獨立的字幕上傳與 YouTube 章節產生服務，部署目標為目前的 x86_64 主機與 AMD Radeon RX 9060 XT（gfx1200），使用 ROCm 10.2 和 llama.cpp HIP 後端。Web 程式不匯入 PySide6，也不依賴桌面應用程式；必要的字幕解析、提示詞、滑動視窗與章節整理程式已複製到 `app/inference.py`。
+獨立的字幕上傳與 YouTube 章節產生服務，，使用 ROCm 10.2 和 llama.cpp HIP 後端。Web 程式不匯入 PySide6，也不依賴桌面應用程式；必要的字幕解析、提示詞、滑動視窗與章節整理程式已複製到 `app/inference.py`。
 
 ## 模型
 
-目前桌面設定使用 `model_120_30` LoRA Adapter，基礎模型為 Llama 3.2 3B。Pi 上使用 CPU 推論，因此部署模型採 **GGUF Q4_K_M**。預設模型檔名：
-
-```text
-web/models/chapter-q4_k_m.gguf
-```
+目前桌面設定使用 `model_120_30` LoRA Adapter，基礎模型為 Llama 3.2 3B。
 
 GGUF 是由基礎模型與 LoRA Adapter 合併、量化後的獨立模型。Compose 會將 `web/models/` 唯讀掛載至 llama.cpp 容器；權重不包進 Docker image，也不會透過程式自動下載。此目錄中的 `.gguf` 由 Git 忽略，部署時請保留在 `web/models/`。
 
@@ -39,7 +35,7 @@ cmake --build llama.cpp/build --target llama-quantize -j2
 
 腳本會複製基礎模型的 `LICENSE.txt` 和 `USE_POLICY.md` 至模型目錄。轉換或移轉 Llama 權重時，須遵守隨模型提供的授權條款。不要在未確認授權條款前將包含權重的映像公開發布。
 
-## 本機 Docker 部署與 Cloudflare Tunnel
+## Docker 部署
 
 Compose 會建立兩個服務：ROCm 10.2 的 llama.cpp HIP 推論服務，以及 FastAPI Web 服務。GPU 容器僅映射 `/dev/kfd` 和 `/dev/dri`，推論層數設為 99；模型維持唯讀掛載。首次建置會下載約 8.8 GiB 的 ROCm 開發映像並編譯 llama.cpp，需保留數 GB 的磁碟與記憶體空間。
 
@@ -60,8 +56,6 @@ docker compose up -d --build
 curl -fsS http://127.0.0.1:8000/health
 ```
 
-再透過既有 Tunnel 開啟 `https://yt-slm.windson.cc`。`llama` 服務不發布主機埠，Web 只綁 loopback，外部請求由 Cloudflare Tunnel 轉入。
-
 若需調整 context 或 CPU 工作緒，可修改 `web/.env`；預設為 Q4_K_M、8,192 token context、6 個 CPU 工作緒、一次一個推論工作：
 
 ```dotenv
@@ -70,8 +64,6 @@ LLAMA_CTX_SIZE=8192
 LLAMA_THREADS=6
 LLAMA_CPP_REF=master
 ```
-
-Tunnel 由主機上的既有 `cloudflared` 程序負責連線；其 token 與設定不需複製到本服務。若目前尚未設定 Cloudflare Access，Web 應用本身沒有登入頁，請先在 Cloudflare Dashboard 將 `yt-slm.windson.cc` 設為受保護的 Self-hosted application。
 
 字幕上傳上限為 10 MiB，支援 `.srt`、`.vtt` 和含時間碼的 `.txt`。Web 服務只允許一個推論工作同時執行，並提供進度、中止、YouTube 格式 TXT 與 JSON 下載。上傳字幕不會保存為歷史檔案；multipart 暫存由 Web 框架在請求結束後清理，工作完成後也會清除記憶體內的字幕內容。
 
