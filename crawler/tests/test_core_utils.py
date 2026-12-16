@@ -139,6 +139,28 @@ class CoreUtilsTests(unittest.TestCase):
             ("00:00 - Introduction", [{"start_time": 0.0, "title": "Introduction"}]),
         )
 
+    def test_chapter_clustering_merges_adjacent_normalized_duplicate_titles(self):
+        text, clusters = core_utils.sanitize_and_cluster_chapters(
+            [
+                {"start_time": 0.0, "title": "Proving the theorem"},
+                {"start_time": 118.0, "title": " proving THE theorem! "},
+                {"start_time": 300.0, "title": "Induction"},
+                {"start_time": 500.0, "title": "Well-Ordering Property"},
+                {"start_time": 700.0, "title": "induction"},
+            ]
+        )
+
+        self.assertEqual(
+            [(chapter["start_time"], chapter["title"]) for chapter in clusters],
+            [
+                (0.0, "Proving the theorem"),
+                (300.0, "Induction"),
+                (500.0, "Well-Ordering Property"),
+                (700.0, "induction"),
+            ],
+        )
+        self.assertNotIn("01:58 - proving THE theorem!", text)
+
     def test_ndjson_parser_and_atomic_bytes_writer(self):
         self.assertEqual(core_utils.parse_ndjson_line('{"event":"DONE"}'), {"event": "DONE"})
         self.assertEqual(core_utils.parse_ndjson_line("not json"), {"event": "UNKNOWN", "data": "not json"})

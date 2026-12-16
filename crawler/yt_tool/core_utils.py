@@ -11,6 +11,7 @@ import sys
 import threading
 import time
 import urllib.parse
+import unicodedata
 
 from .i18n import tr
 
@@ -133,7 +134,9 @@ def seconds_to_timestamp(sec_float, force_hours=False):
 
 CHAPTER_SYSTEM_PROMPT = (
     "You are an expert video editor. Analyze the subtitle lines and identify where new chapters begin "
-    "by outputting their local line index and a concise title. If no new chapter starts in this segment, output None."
+    "by outputting their local line index and a concise, specific title. Do not repeat the same or a near-identical "
+    "title in consecutive chapter entries; keep continuous discussion of the same subtopic in one chapter, and use "
+    "more specific wording when the topic changes. If no new chapter starts in this segment, output None."
 )
 
 
@@ -318,7 +321,12 @@ def sanitize_and_cluster_chapters(predicted_chapters, min_interval=10):
         if not clusters:
             clusters.append(chap)
             continue
-            
+
+        current_title = _normalize_chapter_title(chap.get("title", ""))
+        previous_title = _normalize_chapter_title(clusters[-1].get("title", ""))
+        if current_title and current_title == previous_title:
+            continue
+
         last_chap = clusters[-1]
         if chap["start_time"] - last_chap["start_time"] < min_interval:
             if len(chap["title"]) > len(last_chap["title"]):
@@ -332,6 +340,12 @@ def sanitize_and_cluster_chapters(predicted_chapters, min_interval=10):
         output_lines.append(f"{ts_str} - {cluster['title']}")
         
     return "\n".join(output_lines), clusters
+
+
+def _normalize_chapter_title(title):
+    """Normalize case, Unicode variants, whitespace, and punctuation for duplicate checks."""
+    normalized = unicodedata.normalize("NFKC", str(title or "")).casefold()
+    return re.sub(r"[\W_]+", "", normalized, flags=re.UNICODE)
 
 
 
