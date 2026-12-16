@@ -1,0 +1,85 @@
+<!doctype html>
+<html lang="zh-Hant">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <meta name="theme-color" content="#10151b">
+    <title>YouTube 章節產生器</title>
+    <link rel="stylesheet" href="/static/app.css">
+  </head>
+  <body>
+    <main class="shell">
+      <header class="topbar">
+        <div class="brand-mark" aria-hidden="true">YT</div>
+        <div>
+          <p class="eyebrow">LOCAL AI WORKBENCH</p>
+          <h1>YouTube 章節產生器</h1>
+        </div>
+        <div class="runtime"><span class="pulse"></span><span id="runtime-status">檢查推論服務…</span></div>
+      </header>
+
+      <section class="intro">
+        <p class="eyebrow">字幕分析</p>
+        <h2>把字幕轉成影片章節</h2>
+        <p>上傳帶時間碼的字幕，模型會辨識主題轉折並產生可貼入 YouTube 說明欄的章節清單。</p>
+      </section>
+
+      <section class="panel upload-panel">
+        <form id="inference-form">
+          <label class="drop-zone" id="drop-zone" for="subtitle-file">
+            <input id="subtitle-file" name="file" type="file" accept=".srt,.vtt,.txt" required>
+            <span class="upload-icon" aria-hidden="true">↑</span>
+            <span class="drop-title" id="file-label">選擇或拖曳字幕檔到這裡</span>
+            <span class="drop-hint">SRT、WebVTT 或含時間碼的 TXT · 最大 10 MiB</span>
+          </label>
+
+          <details class="settings">
+            <summary>推論設定</summary>
+            <div class="settings-grid">
+              <label>視窗大小
+                <input type="number" name="window_size" value="60" min="20" max="200">
+              </label>
+              <label>重疊字幕行數
+                <input type="number" name="stride" value="15" min="0" max="199">
+              </label>
+              <label>章節最小間隔（秒）
+                <input type="number" name="min_interval" value="10" min="5" max="60">
+              </label>
+            </div>
+          </details>
+
+          <div class="form-actions">
+            <p class="privacy-note">字幕只用於這次推論，不會保存為歷史檔案。</p>
+            <button class="button primary" id="submit-button" type="submit">產生章節 <span aria-hidden="true">→</span></button>
+          </div>
+        </form>
+      </section>
+
+      <section class="panel progress-panel hidden" id="progress-panel" aria-live="polite">
+        <div class="section-heading">
+          <div><p class="eyebrow">推論狀態</p><h2 id="progress-title">準備中</h2></div>
+          <button class="button subtle" id="cancel-button" type="button">中止</button>
+        </div>
+        <div class="progress-track"><div id="progress-bar"></div></div>
+        <div class="progress-meta"><span id="progress-message">等待模型回應</span><span id="progress-count">0 / 0</span></div>
+        <p class="error-message hidden" id="error-message"></p>
+      </section>
+
+      <section class="panel result-panel hidden" id="result-panel">
+        <div class="section-heading">
+          <div><p class="eyebrow">推論結果</p><h2>影片章節</h2></div>
+          <div class="result-actions">
+            <button class="button subtle" id="copy-button" type="button">複製文字</button>
+            <a class="button subtle disabled" id="download-txt" href="#">下載 TXT</a>
+            <a class="button subtle disabled" id="download-json" href="#">下載 JSON</a>
+          </div>
+        </div>
+        <textarea id="result-text" rows="8" readonly aria-label="YouTube 章節結果"></textarea>
+        <p class="result-summary" id="result-summary"></p>
+      </section>
+
+      <footer><span>ARM64 CPU inference</span><span>字幕分析在本機完成</span></footer>
+    </main>
+    <script src="/static/app.js" defer></script>
+  </body>
+</html>

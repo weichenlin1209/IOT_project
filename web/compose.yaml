@@ -1,0 +1,53 @@
+services:
+  llama:
+    build:
+      context: .
+      dockerfile: Dockerfile.llama
+      args:
+        LLAMA_CPP_REF: ${LLAMA_CPP_REF:-master}
+        AMDGPU_TARGETS: gfx1200
+    command:
+      - --model
+      - /models/${MODEL_FILE:-chapter-q4_k_m.gguf}
+      - --host
+      - 0.0.0.0
+      - --port
+      - "8081"
+      - --ctx-size
+      - ${LLAMA_CTX_SIZE:-8192}
+      - --threads
+      - ${LLAMA_THREADS:-4}
+      - --n-gpu-layers
+      - "99"
+      - --parallel
+      - "1"
+    devices:
+      - /dev/kfd:/dev/kfd
+      - /dev/dri:/dev/dri
+    environment:
+      HIP_VISIBLE_DEVICES: "0"
+      ROCR_VISIBLE_DEVICES: "0"
+    volumes:
+      - ./models:/models:ro
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8081/health"]
+      interval: 20s
+      timeout: 5s
+      retries: 30
+      start_period: 60s
+    restart: unless-stopped
+    init: true
+
+  web:
+    build:
+      context: .
+      dockerfile: Dockerfile.web
+    environment:
+      LLAMA_API_URL: http://llama:8081/v1/chat/completions
+    depends_on:
+      llama:
+        condition: service_healthy
+    ports:
+      - "127.0.0.1:8000:8000"
+    restart: unless-stopped
+    init: true

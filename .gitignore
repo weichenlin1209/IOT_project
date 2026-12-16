@@ -16,3 +16,6 @@ mods_model/
 model_evaluation_report.json
 model_evaluation_predictions.jsonl
 logs/
+web/models/*.gguf
+web/models/*.gguf.tmp
+web/models/.conversion/

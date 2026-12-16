@@ -1,0 +1,26 @@
+FROM rocm/dev-ubuntu-24.04:10.2.0-full
+
+ARG LLAMA_CPP_REF=master
+ARG AMDGPU_TARGETS=gfx1200
+ENV DEBIAN_FRONTEND=noninteractive \
+    ROCM_PATH=/opt/rocm
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    ca-certificates cmake curl git g++ libcurl4-openssl-dev make \
+    && rm -rf /var/lib/apt/lists/*
+
+RUN git clone --depth 1 --branch "${LLAMA_CPP_REF}" https://github.com/ggml-org/llama.cpp.git /src/llama.cpp
+WORKDIR /src/llama.cpp
+RUN HIPCXX="$(hipconfig -l)/clang" HIP_PATH="$(hipconfig -R)" \
+    cmake -S . -B build \
+      -DCMAKE_BUILD_TYPE=Release \
+      -DGGML_NATIVE=ON \
+      -DGGML_HIP=ON \
+      -DGPU_TARGETS="${AMDGPU_TARGETS}" \
+      -DAMDGPU_TARGETS="${AMDGPU_TARGETS}" \
+      -DLLAMA_BUILD_SERVER=ON \
+      -DLLAMA_BUILD_TESTS=OFF \
+    && cmake --build build --target llama-server -j2
+
+EXPOSE 8081
+ENTRYPOINT ["/src/llama.cpp/build/bin/llama-server"]
