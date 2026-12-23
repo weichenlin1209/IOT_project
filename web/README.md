@@ -17,12 +17,12 @@ Compose 會在本機建置 ROCm 10.2 llama.cpp HIP 推論服務和 FastAPI Web �
 
 ```bash
 cd web
-sha256sum -c models/SHA256SUMS
+(cd models && sha256sum -c SHA256SUMS)
 docker compose config
 docker compose up -d --build
 ```
 
-Web 只綁定 `127.0.0.1:8000`；推論服務只在 Compose 內部網路提供。打開 `http://127.0.0.1:8000`，上傳 `.srt`、`.vtt` 或含時間碼的 `.txt`，確認進度與 YouTube 章節結果。
+Web 只綁定 `127.0.0.1:8000`；推論服務只在 Compose 內部網路提供。打開 `http://127.0.0.1:8000`，上傳字幕檔或切換到「貼上字幕文字」，提供含時間碼的 SRT／WebVTT 內容，再確認進度與 YouTube 章節結果。
 
 檢查服務健康狀態：
 
@@ -89,7 +89,7 @@ cd web
 ../venv/bin/python -m compileall -q app tests scripts
 ```
 
-測試涵蓋 SRT/WebVTT 解析、滑動視窗、時間碼映射、章節合併、上傳驗證、SSE 工作狀態與結果下載。完整 GPU 端到端測試則需啟動 Compose 服務並上傳實際字幕檔。
+測試涵蓋 SRT/WebVTT 解析、滑動視窗、時間碼映射、章節合併、檔案上傳與貼上文字、SSE 工作狀態及結果下載。完整 GPU 端到端測試則需啟動 Compose 服務並提交實際字幕內容。
 
 ### HTTP API
 
@@ -97,7 +97,7 @@ cd web
 |---|---|
 | `GET /` | Web 上傳與結果頁面 |
 | `GET /health` | 檢查 Web 和 llama.cpp 健康狀態 |
-| `POST /api/inference` | 上傳字幕並建立推論工作；multipart 欄位包含 `file`、`window_size`、`stride`、`min_interval` |
+| `POST /api/inference` | 以 `file` 或 `subtitle_text` 擇一輸入字幕，並建立推論工作；另可帶 `window_size`、`stride`、`min_interval` |
 | `GET /api/jobs/{job_id}` | 查詢工作狀態 |
 | `GET /api/jobs/{job_id}/events` | 以 Server-Sent Events 接收開始、進度、完成、失敗或取消事件 |
 | `POST /api/jobs/{job_id}/cancel` | 中止推論工作 |
@@ -110,10 +110,12 @@ Web 服務同一時間只接受一個推論工作；上傳字幕不保存為歷�
 
 - 頁面模板：`app/templates/index.html`
 - 樣式：`app/static/app.css`
-- 瀏覽器端上傳、SSE 與下載流程：`app/static/app.js`
+- 瀏覽器端檔案／貼上切換、SSE 與下載流程：`app/static/app.js`
 - 測試字幕：`app/static/test.txt`，可透過 `http://127.0.0.1:8000/static/test.txt` 直接取用
 
-容器映像會在建置時複製整個 `app/` 目錄，前端或後端程式修改後需重建 `web` 服務。`app/static/test.txt` 是靜態測試資源，會隨 Web 映像提供；不要放入私密資料。
+文字貼上欄接受含時間碼的 SRT／WebVTT 文字；沒有時間碼時無法映射成 YouTube 章節。頁面上的「載入測試字幕」會讀取 `app/static/test.txt`，網址為 `http://127.0.0.1:8000/static/test.txt`。這是靜態公開資源，不要放入私密資料。
+
+容器映像會在建置時複製整個 `app/` 目錄，前端或後端程式修改後需重建 `web` 服務。
 
 ## 模型管理
 

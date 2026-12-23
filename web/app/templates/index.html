@@ -18,12 +18,29 @@
 
       <section class="panel upload-panel">
         <form id="inference-form">
-          <label class="drop-zone" id="drop-zone" for="subtitle-file">
-            <input id="subtitle-file" name="file" type="file" accept=".srt,.vtt,.txt" required>
-            <span class="upload-icon" aria-hidden="true">↑</span>
-            <span class="drop-title" id="file-label">選擇或拖曳字幕檔到這裡</span>
-            <span class="drop-hint">SRT、WebVTT · 最大 10 MiB</span>
-          </label>
+          <div class="input-modes" role="tablist" aria-label="字幕輸入方式">
+            <button class="mode-button active" id="file-mode-button" type="button" role="tab" aria-selected="true">上傳檔案</button>
+            <button class="mode-button" id="paste-mode-button" type="button" role="tab" aria-selected="false">貼上字幕文字</button>
+          </div>
+
+          <div id="file-source-panel" role="tabpanel">
+            <label class="drop-zone" id="drop-zone" for="subtitle-file">
+              <input id="subtitle-file" name="file" type="file" accept=".srt,.vtt,.txt" required>
+              <span class="upload-icon" aria-hidden="true">↑</span>
+              <span class="drop-title" id="file-label">選擇或拖曳字幕檔到這裡</span>
+              <span class="drop-hint">SRT、WebVTT 或含時間碼的 TXT · 最大 10 MiB</span>
+            </label>
+          </div>
+
+          <div class="paste-source-panel hidden" id="paste-source-panel" role="tabpanel" aria-labelledby="paste-mode-button">
+            <label class="paste-label" for="subtitle-text">貼上 SRT／WebVTT 字幕內容</label>
+            <textarea id="subtitle-text" name="subtitle_text" rows="12" maxlength="10485760" disabled
+              placeholder="WEBVTT&#10;&#10;00:00:00.000 --> 00:00:03.000&#10;請貼上包含時間碼的字幕文字…"></textarea>
+            <div class="paste-meta">
+              <span id="paste-count">0 字元 · 最大 10 MiB</span>
+              <button class="button subtle" id="load-sample-button" type="button">載入測試字幕</button>
+            </div>
+          </div>
 
           <details class="settings">
             <summary>推論設定</summary>
@@ -41,7 +58,7 @@
           </details>
 
           <div class="form-actions">
-            <p class="privacy-note">               </p>
+            <p class="privacy-note">    </p>
             <button class="button primary" id="submit-button" type="submit">產生章節 <span aria-hidden="true">→</span></button>
           </div>
         </form>

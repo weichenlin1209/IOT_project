@@ -41,15 +41,12 @@ async def health() -> JSONResponse:
 
 @app.post("/api/inference")
 async def start_inference(
-    file: UploadFile = File(...),
+    file: UploadFile | None = File(default=None),
+    subtitle_text: str | None = Form(default=None),
     window_size: int = Form(default=60),
     stride: int = Form(default=15),
     min_interval: int = Form(default=10),
 ) -> dict:
-    filename = Path(file.filename or "subtitle.srt").name
-    suffix = Path(filename).suffix.lower()
-    if suffix not in ALLOWED_SUFFIXES:
-        raise HTTPException(status_code=415, detail="只接受 .srt、.vtt 或含時間碼的 .txt 字幕檔。")
     if not 20 <= window_size <= 200:
         raise HTTPException(status_code=422, detail="視窗大小必須介於 20 到 200 行。")
     if not 0 <= stride < window_size:
@@ -57,26 +54,49 @@ async def start_inference(
     if not 5 <= min_interval <= 60:
         raise HTTPException(status_code=422, detail="章節最小間隔必須介於 5 到 60 秒。")
 
-    content = await file.read(MAX_UPLOAD_BYTES + 1)
-    await file.close()
-    if len(content) > MAX_UPLOAD_BYTES:
-        raise HTTPException(status_code=413, detail="字幕檔大小不可超過 10 MiB。")
-    if not content:
-        raise HTTPException(status_code=422, detail="字幕檔是空的。")
+    pasted_text = subtitle_text or ""
+    has_pasted_text = bool(pasted_text.strip())
+    if file is not None and has_pasted_text:
+        await file.close()
+        raise HTTPException(status_code=422, detail="請選擇字幕檔或貼上文字，一次只能使用一種輸入方式。")
+    if file is None and not has_pasted_text:
+        raise HTTPException(status_code=422, detail="請選擇字幕檔或貼上字幕文字。")
 
-    text = None
-    for encoding in ("utf-8-sig", "utf-8", "cp950"):
-        try:
-            text = content.decode(encoding)
-            break
-        except UnicodeDecodeError:
-            continue
-    if text is None:
-        raise HTTPException(status_code=422, detail="無法辨識字幕檔編碼，請使用 UTF-8 或 Big5。")
+    if file is not None:
+        filename = Path(file.filename or "subtitle.srt").name
+        suffix = Path(filename).suffix.lower()
+        if suffix not in ALLOWED_SUFFIXES:
+            await file.close()
+            raise HTTPException(status_code=415, detail="只接受 .srt、.vtt 或含時間碼的 .txt 字幕檔。")
+
+        content = await file.read(MAX_UPLOAD_BYTES + 1)
+        await file.close()
+        if len(content) > MAX_UPLOAD_BYTES:
+            raise HTTPException(status_code=413, detail="字幕檔大小不可超過 10 MiB。")
+        if not content:
+            raise HTTPException(status_code=422, detail="字幕檔是空的。")
+
+        text = None
+        for encoding in ("utf-8-sig", "utf-8", "cp950"):
+            try:
+                text = content.decode(encoding)
+                break
+            except UnicodeDecodeError:
+                continue
+        if text is None:
+            raise HTTPException(status_code=422, detail="無法辨識字幕檔編碼，請使用 UTF-8 或 Big5。")
+    else:
+        filename = "pasted-subtitles.txt"
+        if len(pasted_text.encode("utf-8")) > MAX_UPLOAD_BYTES:
+            raise HTTPException(status_code=413, detail="貼上的字幕文字不可超過 10 MiB。")
+        text = pasted_text
 
     subtitles = parse_raw_subtitles_text(text)
     if not subtitles:
-        raise HTTPException(status_code=422, detail="找不到有效字幕時間碼；請上傳 SRT、WebVTT 或含時間碼的 TXT。")
+        raise HTTPException(
+            status_code=422,
+            detail="找不到有效字幕時間碼；請提供 SRT、WebVTT 或含時間碼的文字。",
+        )
 
     try:
         job = job_manager.submit(filename, subtitles, window_size, stride, min_interval)

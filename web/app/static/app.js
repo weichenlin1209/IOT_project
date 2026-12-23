@@ -2,6 +2,13 @@ const form = document.querySelector("#inference-form");
 const fileInput = document.querySelector("#subtitle-file");
 const fileLabel = document.querySelector("#file-label");
 const dropZone = document.querySelector("#drop-zone");
+const fileModeButton = document.querySelector("#file-mode-button");
+const pasteModeButton = document.querySelector("#paste-mode-button");
+const fileSourcePanel = document.querySelector("#file-source-panel");
+const pasteSourcePanel = document.querySelector("#paste-source-panel");
+const subtitleText = document.querySelector("#subtitle-text");
+const pasteCount = document.querySelector("#paste-count");
+const loadSampleButton = document.querySelector("#load-sample-button");
 const runtimeStatus = document.querySelector("#runtime-status");
 const runtimePulse = document.querySelector(".pulse");
 const progressPanel = document.querySelector("#progress-panel");
@@ -16,6 +23,28 @@ const submitButton = document.querySelector("#submit-button");
 const cancelButton = document.querySelector("#cancel-button");
 let activeJobId = null;
 let eventSource = null;
+let inputMode = "file";
+
+function setInputMode(mode) {
+  inputMode = mode;
+  const pasteMode = mode === "paste";
+  fileSourcePanel.classList.toggle("hidden", pasteMode);
+  pasteSourcePanel.classList.toggle("hidden", !pasteMode);
+  fileInput.disabled = pasteMode;
+  fileInput.required = !pasteMode;
+  subtitleText.disabled = !pasteMode;
+  subtitleText.required = pasteMode;
+  fileModeButton.classList.toggle("active", !pasteMode);
+  pasteModeButton.classList.toggle("active", pasteMode);
+  fileModeButton.setAttribute("aria-selected", String(!pasteMode));
+  pasteModeButton.setAttribute("aria-selected", String(pasteMode));
+}
+
+function updatePasteCount() {
+  const characters = subtitleText.value.length;
+  const byteCount = new TextEncoder().encode(subtitleText.value).length;
+  pasteCount.textContent = `${characters.toLocaleString()} 字元 · ${byteCount.toLocaleString()} / 10 MiB`;
+}
 
 async function checkRuntime() {
   try {
@@ -34,6 +63,24 @@ async function checkRuntime() {
 
 fileInput.addEventListener("change", () => {
   fileLabel.textContent = fileInput.files?.[0]?.name || "選擇或拖曳字幕檔到這裡";
+});
+fileModeButton.addEventListener("click", () => setInputMode("file"));
+pasteModeButton.addEventListener("click", () => setInputMode("paste"));
+subtitleText.addEventListener("input", updatePasteCount);
+loadSampleButton.addEventListener("click", async () => {
+  loadSampleButton.disabled = true;
+  try {
+    const response = await fetch("/static/test.txt");
+    if (!response.ok) throw new Error("無法載入測試字幕");
+    subtitleText.value = await response.text();
+    updatePasteCount();
+    setInputMode("paste");
+    subtitleText.focus();
+  } catch (error) {
+    pasteCount.textContent = error.message;
+  } finally {
+    loadSampleButton.disabled = false;
+  }
 });
 
 for (const eventName of ["dragenter", "dragover"]) {
@@ -125,12 +172,14 @@ function connectToJob(jobId) {
 
 form.addEventListener("submit", async (event) => {
   event.preventDefault();
-  if (!fileInput.files?.length) return;
+  if (!form.reportValidity()) return;
+  if (inputMode === "file" && !fileInput.files?.length) return;
+  if (inputMode === "paste" && !subtitleText.value.trim()) return;
   errorMessage.classList.add("hidden");
   resultPanel.classList.add("hidden");
   progressPanel.classList.remove("hidden");
   progressTitle.textContent = "排入推論佇列";
-  progressMessage.textContent = "上傳字幕並檢查格式…";
+  progressMessage.textContent = inputMode === "paste" ? "檢查貼上的字幕…" : "上傳字幕並檢查格式…";
   progressCount.textContent = "0 / 0";
   progressBar.style.width = "0%";
   cancelButton.classList.remove("hidden");
