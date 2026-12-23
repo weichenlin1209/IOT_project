@@ -24,7 +24,7 @@ button, input, textarea { font: inherit; }
 .topbar, .section-heading, .form-actions, .progress-meta, footer { display: flex; align-items: center; justify-content: space-between; }
 .topbar { gap: 14px; padding-bottom: 32px; border-bottom: 1px solid rgba(145, 160, 173, .16); }
 .brand-mark { display: grid; width: 42px; height: 42px; place-items: center; border: 1px solid #3c7263; border-radius: 12px; color: var(--accent); font-family: ui-monospace, monospace; font-size: 15px; font-weight: 500; }
-.topbar h1 { margin: 2px 0 0; font-size: 16px; font-weight: 600; }
+.topbar h1 { margin: 2px 0 0; font-size: 29px; font-weight: 600; }
 .eyebrow { margin: 0; color: var(--accent); font-family: ui-monospace, monospace; font-size: 10px; letter-spacing: .14em; text-transform: uppercase; }
 .runtime { display: flex; align-items: center; gap: 9px; margin-left: auto; color: var(--muted); font-size: 12px; }
 .pulse { width: 7px; height: 7px; border-radius: 50%; background: #e2b45e; box-shadow: 0 0 12px currentColor; }

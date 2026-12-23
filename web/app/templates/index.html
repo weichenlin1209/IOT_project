@@ -10,19 +10,11 @@
   <body>
     <main class="shell">
       <header class="topbar">
-        <div class="brand-mark" aria-hidden="true">YT</div>
         <div>
-          <p class="eyebrow">LOCAL AI WORKBENCH</p>
           <h1>YouTube 章節產生器</h1>
         </div>
         <div class="runtime"><span class="pulse"></span><span id="runtime-status">檢查推論服務…</span></div>
       </header>
-
-      <section class="intro">
-        <p class="eyebrow">字幕分析</p>
-        <h2>把字幕轉成影片章節</h2>
-        <p>上傳帶時間碼的字幕，模型會辨識主題轉折並產生可貼入 YouTube 說明欄的章節清單。</p>
-      </section>
 
       <section class="panel upload-panel">
         <form id="inference-form">
@@ -30,7 +22,7 @@
             <input id="subtitle-file" name="file" type="file" accept=".srt,.vtt,.txt" required>
             <span class="upload-icon" aria-hidden="true">↑</span>
             <span class="drop-title" id="file-label">選擇或拖曳字幕檔到這裡</span>
-            <span class="drop-hint">SRT、WebVTT 或含時間碼的 TXT · 最大 10 MiB</span>
+            <span class="drop-hint">SRT、WebVTT · 最大 10 MiB</span>
           </label>
 
           <details class="settings">
@@ -49,7 +41,7 @@
           </details>
 
           <div class="form-actions">
-            <p class="privacy-note">字幕只用於這次推論，不會保存為歷史檔案。</p>
+            <p class="privacy-note">               </p>
             <button class="button primary" id="submit-button" type="submit">產生章節 <span aria-hidden="true">→</span></button>
           </div>
         </form>
@@ -78,7 +70,6 @@
         <p class="result-summary" id="result-summary"></p>
       </section>
 
-      <footer><span>ARM64 CPU inference</span><span>字幕分析在本機完成</span></footer>
     </main>
     <script src="/static/app.js" defer></script>
   </body>
