@@ -1,47 +1,19 @@
 # YouTube 章節推論 Web 服務
 
-獨立的字幕上傳與 YouTube 章節產生服務，，使用 ROCm 10.2 和 llama.cpp HIP 後端。Web 程式不匯入 PySide6，也不依賴桌面應用程式；必要的字幕解析、提示詞、滑動視窗與章節整理程式已複製到 `app/inference.py`。
+獨立的字幕上傳與 YouTube 章節產生服務，部署於 x86_64 主機，使用 ROCm 10.2 與 llama.cpp HIP 後端。
 
-## 模型
+## 快速開始：本機 Docker 測試
 
-目前桌面設定使用 `model_120_30` LoRA Adapter，基礎模型為 Llama 3.2 3B。
+### 前置條件
 
-GGUF 是由基礎模型與 LoRA Adapter 合併、量化後的獨立模型。Compose 會將 `web/models/` 唯讀掛載至 llama.cpp 容器；權重不包進 Docker image，也不會透過程式自動下載。此目錄中的 `.gguf` 由 Git 忽略，部署時請保留在 `web/models/`。
+- 64-bit Linux x86_64 主機，AMD GPU／主機驅動支援 ROCm 10.2 與 gfx1200。
+- Docker Engine 與 Docker Compose Plugin；目前帳號可存取 Docker daemon。
 
-本次產生的 Q4_K_M 檔案約 1.9 GiB，SHA-256 記錄在 `web/models/SHA256SUMS`。
+Compose 會在本機建置 ROCm 10.2 llama.cpp HIP 推論服務和 FastAPI Web 服務。首次建置會下載約 8.8 GiB 的 ROCm 開發映像並編譯 llama.cpp，請預留磁碟空間與建置時間。
 
-### 在目前工作站準備模型
+### 建置與啟動
 
-需要可讀取專案本機模型的工作站，以及 Python 環境中的 `torch`、`transformers`、`peft`。轉換會載入 3B 基礎模型並產生中間 F16 GGUF，請預留足夠的磁碟空間與記憶體。建議在 GPU 工作站轉換，不要在 Pi 上執行。
-
-先取得 llama.cpp，安裝 GGUF 轉換工具需求並建置量化程式：
-
-```bash
-git clone https://github.com/ggml-org/llama.cpp.git
-python -m pip install gguf sentencepiece 'protobuf>=4.21,<5'
-cmake -S llama.cpp -B llama.cpp/build \
-  -DCMAKE_BUILD_TYPE=Release \
-  -DGGML_NATIVE=ON
-cmake --build llama.cpp/build --target llama-quantize -j2
-```
-
-在專案根目錄執行轉換器（使用專案既有的 PyTorch／Transformers／PEFT 環境；不要用 llama.cpp 的 converter requirements 覆蓋 ROCm/CUDA 版 PyTorch）：
-
-```bash
-./venv/bin/python web/scripts/convert_model.py --llama-cpp ./llama.cpp
-```
-
-產物會寫入 `web/models/chapter-q4_k_m.gguf`。其他量化等級可用 `--quantization Q3_K_M` 或 `--quantization Q5_K_M`；第一版建議維持 Q4_K_M，再於 Pi 上驗證速度和結果品質。
-
-腳本會複製基礎模型的 `LICENSE.txt` 和 `USE_POLICY.md` 至模型目錄。轉換或移轉 Llama 權重時，須遵守隨模型提供的授權條款。不要在未確認授權條款前將包含權重的映像公開發布。
-
-## Docker 部署
-
-Compose 會建立兩個服務：ROCm 10.2 的 llama.cpp HIP 推論服務，以及 FastAPI Web 服務。GPU 容器僅映射 `/dev/kfd` 和 `/dev/dri`，推論層數設為 99；模型維持唯讀掛載。首次建置會下載約 8.8 GiB 的 ROCm 開發映像並編譯 llama.cpp，需保留數 GB 的磁碟與記憶體空間。
-
-本機埠只綁 `127.0.0.1:8000`，符合既有 host `cloudflared` 的來源設定。**不需再啟動第二個 cloudflared 容器**。請確認 Cloudflare Tunnel 的 published application route 指向 `http://localhost:8000`，並建議在 `yt-slm.windson.cc` 上設定 Cloudflare Access，只允許你的登入帳號。
-
-在專案根目錄執行：
+從專案根目錄執行：
 
 ```bash
 cd web
@@ -50,49 +22,125 @@ docker compose config
 docker compose up -d --build
 ```
 
-服務啟動後，可先在本機檢查：
+Web 只綁定 `127.0.0.1:8000`；推論服務只在 Compose 內部網路提供。打開 `http://127.0.0.1:8000`，上傳 `.srt`、`.vtt` 或含時間碼的 `.txt`，確認進度與 YouTube 章節結果。
+
+檢查服務健康狀態：
 
 ```bash
 curl -fsS http://127.0.0.1:8000/health
+docker compose ps
 ```
 
-若需調整 context 或 CPU 工作緒，可修改 `web/.env`；預設為 Q4_K_M、8,192 token context、6 個 CPU 工作緒、一次一個推論工作：
+### 常用操作
+
+```bash
+# 查看服務日誌
+docker compose logs -f web llama
+
+# 停止服務，但保留映像與模型
+docker compose down
+
+# 再次啟動既有服務
+docker compose up -d
+```
+
+修改 `.env` 中的模型檔名或推論服務參數後，讓 Compose 重新建立 llama 服務：
+
+```bash
+docker compose up -d --force-recreate llama
+```
+
+修改 Web 程式或前端檔案後，重新建置並建立 Web 容器：
+
+```bash
+docker compose up -d --build --force-recreate web
+```
+
+## 開發者指南
+
+### 專案結構
+
+```text
+web/
+├── app/
+│   ├── app.py              # FastAPI 頁面與 HTTP API
+│   ├── inference.py        # 字幕解析、滑動視窗、章節整理
+│   ├── jobs.py             # 單工作佇列、進度事件與取消
+│   ├── llama_client.py     # llama.cpp OpenAI-compatible API client
+│   ├── templates/index.html
+│   └── static/             # CSS、JavaScript、測試字幕
+├── models/                 # 唯讀掛載的 GGUF 模型（Git 忽略）
+├── scripts/convert_model.py
+├── tests/
+├── compose.yaml
+├── Dockerfile.web
+└── Dockerfile.llama
+```
+
+`app/inference.py` 是從桌面版推論邏輯複製並改寫的純 Python 模組；它不依賴 PySide6。Compose 以 HTTP 呼叫 llama.cpp，推論工作依字幕行數切成視窗，逐視窗回報進度，再把章節時間碼和標題合併。
+
+### 本機測試
+
+單元與 API 測試使用假模型 client，不會載入 GPU 模型：
+
+```bash
+cd web
+../venv/bin/python -m unittest discover -s tests -v
+../venv/bin/python -m compileall -q app tests scripts
+```
+
+測試涵蓋 SRT/WebVTT 解析、滑動視窗、時間碼映射、章節合併、上傳驗證、SSE 工作狀態與結果下載。完整 GPU 端到端測試則需啟動 Compose 服務並上傳實際字幕檔。
+
+### HTTP API
+
+| 方法與路徑 | 用途 |
+|---|---|
+| `GET /` | Web 上傳與結果頁面 |
+| `GET /health` | 檢查 Web 和 llama.cpp 健康狀態 |
+| `POST /api/inference` | 上傳字幕並建立推論工作；multipart 欄位包含 `file`、`window_size`、`stride`、`min_interval` |
+| `GET /api/jobs/{job_id}` | 查詢工作狀態 |
+| `GET /api/jobs/{job_id}/events` | 以 Server-Sent Events 接收開始、進度、完成、失敗或取消事件 |
+| `POST /api/jobs/{job_id}/cancel` | 中止推論工作 |
+| `GET /api/jobs/{job_id}/result.txt` | 下載 YouTube 說明欄格式章節 |
+| `GET /api/jobs/{job_id}/result.json` | 下載結構化章節結果 |
+
+Web 服務同一時間只接受一個推論工作；上傳字幕不保存為歷史檔案，工作結束後會清除記憶體內的字幕內容。
+
+### 前端與靜態檔案
+
+- 頁面模板：`app/templates/index.html`
+- 樣式：`app/static/app.css`
+- 瀏覽器端上傳、SSE 與下載流程：`app/static/app.js`
+- 測試字幕：`app/static/test.txt`，可透過 `http://127.0.0.1:8000/static/test.txt` 直接取用
+
+容器映像會在建置時複製整個 `app/` 目錄，前端或後端程式修改後需重建 `web` 服務。`app/static/test.txt` 是靜態測試資源，會隨 Web 映像提供；不要放入私密資料。
+
+## 模型管理
+
+目前模型為 `model_120_30` LoRA Adapter 合併 Llama 3.2 3B 後轉成的 GGUF Q4_K_M，約 1.9 GiB。模型由 `web/models/` 唯讀掛載，不包進 Docker image，也不會自動下載；GGUF 檔案由 Git 忽略。SHA-256 位於 `models/SHA256SUMS`。
+
+Compose 讀取的模型與服務參數放在 `web/.env`：
 
 ```dotenv
-MODEL_FILE=chapter-q4_k_m.gguf
+MODEL_FILE=<your-model-name>
 LLAMA_CTX_SIZE=8192
 LLAMA_THREADS=6
 LLAMA_CPP_REF=master
 ```
 
-字幕上傳上限為 10 MiB，支援 `.srt`、`.vtt` 和含時間碼的 `.txt`。Web 服務只允許一個推論工作同時執行，並提供進度、中止、YouTube 格式 TXT 與 JSON 下載。上傳字幕不會保存為歷史檔案；multipart 暫存由 Web 框架在請求結束後清理，工作完成後也會清除記憶體內的字幕內容。
+`LLAMA_CTX_SIZE` 是模型上下文長度；調大會增加記憶體用量。網頁上的視窗大小是字幕行數，兩者不同。網頁推論設定預設為視窗 60 行、重疊 15 行、章節最小間隔 10 秒，每次上傳可各自調整。
 
-查看狀態與日誌：
+### 重新轉換 LoRA 模型
 
-```bash
-docker compose ps
-docker compose logs -f web llama
-```
-
-停止服務：
+模型轉換需要基礎模型、Adapter、`torch`、`transformers`、`peft`，以及 llama.cpp 的 `convert_hf_to_gguf.py` 和 `llama-quantize`。目前轉換器預設使用專案的 Llama 3.2 3B 與 `model_120_30`；其他來源可用參數指定：
 
 ```bash
-docker compose down
+./venv/bin/python web/scripts/convert_model.py \
+  --base-model /path/to/base-model \
+  --adapter /path/to/adapter \
+  --llama-cpp /path/to/llama.cpp \
+  --output web/models/my-model-q4.gguf \
+  --quantization Q4_K_M
 ```
 
-## 本機測試
-
-不需要載入模型即可執行字幕解析與工作管理器測試：
-
-```bash
-cd web
-../venv/bin/python -m unittest discover -s tests -v
-```
-
-Web 啟動依賴可用 `llama.cpp` server 測試：
-
-```bash
-python -m pip install -r requirements.txt
-LLAMA_API_URL=http://127.0.0.1:8081/v1/chat/completions \
-  uvicorn app.app:app --host 127.0.0.1 --port 8000
-```
+將新檔放入 `web/models/`，更新 `MODEL_FILE` 後重新建立 llama 容器。轉換會產生大型 F16 中間模型，請預留磁碟空間；也要保留並遵守基礎模型的授權文件。
